@@ -81,6 +81,7 @@ export default function ManagerDashboard({ refreshSignal = 0 }: ManagerDashboard
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authToken, setAuthToken] = useState<string>('');
   const [passwordInput, setPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
 
@@ -192,6 +193,43 @@ export default function ManagerDashboard({ refreshSignal = 0 }: ManagerDashboard
       void loadDashboardData();
     }
   }, [authToken, refreshSignal, loadDashboardData]);
+
+  const handleSetupPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    if (passwordInput.length < minPasswordLen) {
+      setAuthError(`Escolha uma senha com pelo menos ${minPasswordLen} caracteres.`);
+      return;
+    }
+    if (passwordInput !== confirmPasswordInput) {
+      setAuthError('As duas senhas digitadas não coincidem.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const res = await fetch('/api/manager/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: passwordInput }),
+      });
+      const data = (await res.json()) as {
+        token?: string;
+        status?: AuthStatus;
+        error?: string;
+      };
+      if (!res.ok || !data.token) {
+        throw new Error(data.error || 'Falha ao cadastrar senha.');
+      }
+      setAuthStatus(data.status || { configured: true, usingEnvOverride: false });
+      setAuthToken(data.token);
+      setPasswordInput('');
+      setConfirmPasswordInput('');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Erro ao configurar senha.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -339,14 +377,14 @@ export default function ManagerDashboard({ refreshSignal = 0 }: ManagerDashboard
           'Roteiro semanal obrigatório até zerar "não sei quem é" e "nunca visitei".',
       },
       {
-        topic: 'Relacionamento com decisores (agenda Diretoria + baixa de tabela)',
+        topic: 'Relacionamento com decisores (Visita do Diretor + baixa de tabela)',
         blockLabel: 'Mercado',
         questionIds: ['mer_baixa_tabela', 'mer_agenda_diretor', 'mer_top3_clientes'],
         recommendation:
           'Acompanhamento 1:1 para abrir acesso direto a compradores e diretores de obra.',
       },
       {
-        topic: 'Planejamento competitivo 30/60/90 dias e rotina em números',
+        topic: 'Concorrência regional, carteira e rotina em números',
         blockLabel: 'Mercado',
         questionIds: ['mer_concorrencia_30_60_90', 'mer_rotina_numeros', 'mer_carteira_budget'],
         recommendation:
@@ -678,17 +716,59 @@ export default function ManagerDashboard({ refreshSignal = 0 }: ManagerDashboard
             <span>Acesso Restrito à Gestão e Diretoria</span>
           </div>
 
-          {!authStatus.configured ? (
-            <div className="mt-4 space-y-3">
-              <h1 className="text-xl font-bold text-slate-900">Acesso Gerencial Bloqueado</h1>
-              <p className="text-sm leading-relaxed text-slate-600">
-                O acesso administrativo exige configuração prévia no ambiente do servidor antes de
-                ser liberado para login.
+          {!authStatus.configured && !authStatus.usingEnvOverride ? (
+            <>
+              <h1 className="mt-3 text-xl font-bold text-slate-900">
+                Cadastrar Senha Inicial do Gestor
+              </h1>
+              <p className="mt-2 text-sm text-slate-600">
+                Primeiro acesso detectado. Cadastre agora sua senha de gestor (mínimo{' '}
+                {minPasswordLen} caracteres). Após salva, esta tela de cadastro trava
+                automaticamente e apenas você poderá entrar com essa senha.
               </p>
-              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-                Contate o administrador do sistema para concluir a ativação de segurança do painel.
-              </div>
-            </div>
+              <form onSubmit={handleSetupPassword} className="mt-5 space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700">
+                    Nova senha do gestor
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={minPasswordLen}
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder={`Mínimo ${minPasswordLen} caracteres`}
+                    className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 text-sm focus:border-sky-800 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700">
+                    Confirmar senha
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={minPasswordLen}
+                    value={confirmPasswordInput}
+                    onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                    placeholder="Repita a senha"
+                    className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 text-sm focus:border-sky-800 focus:outline-none"
+                  />
+                </div>
+                {authError && (
+                  <p className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700">
+                    {authError}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={authBusy}
+                  className="min-h-[44px] w-full rounded-lg bg-sky-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-900 disabled:opacity-60"
+                >
+                  {authBusy ? 'Salvando...' : 'Cadastrar Senha e Acessar Painel'}
+                </button>
+              </form>
+            </>
           ) : (
             <>
               <h1 className="mt-3 text-xl font-bold text-slate-900">Entrar na Área do Gestor</h1>

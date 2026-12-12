@@ -63,6 +63,26 @@ export async function verifyManagerCredentials(password: string): Promise<boolea
   return verifyPasswordScrypt(password, row.password_hash);
 }
 
+export async function registerInitialManagerPassword(
+  password: string
+): Promise<{ ok: boolean; error?: string }> {
+  const status = await getManagerAuthStatus();
+  if (status.configured || status.usingEnvOverride) {
+    return {
+      ok: false,
+      error: 'A senha do gestor já está cadastrada. Faça login para acessar.',
+    };
+  }
+  if (password.length < MIN_MANAGER_PASSWORD_LENGTH || password.length > 128) {
+    return {
+      ok: false,
+      error: `A senha deve ter entre ${MIN_MANAGER_PASSWORD_LENGTH} e 128 caracteres.`,
+    };
+  }
+  await saveManagerPasswordHash(hashPasswordScrypt(password));
+  return { ok: true };
+}
+
 export async function updateManagerPassword(
   currentPassword: string,
   newPassword: string

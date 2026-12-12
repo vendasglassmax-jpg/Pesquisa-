@@ -12,12 +12,11 @@ import {
   Send,
   Trash2,
 } from 'lucide-react';
-import { BLOCK_CONFIG, PRESET_SELLERS, RUBRIC_LABELS } from '../shared/questions.ts';
+import { BLOCK_CONFIG, PRESET_SELLERS } from '../shared/questions.ts';
 import type {
   BlockId,
   QuestionAnswerPayload,
   QuestionDefinition,
-  RubricCriterionKey,
   SellerPreset,
   SubmissionReceipt,
 } from '../shared/types.ts';
@@ -59,7 +58,7 @@ interface SavedDraft {
   savedAt: string;
 }
 
-const DRAFT_STORAGE_KEY = 'thermo_iso_assessment_draft_v2';
+const DRAFT_STORAGE_KEY = 'thermo_iso_assessment_draft_v3';
 const BLOCK_ORDER: BlockId[] = ['construtivos', 'recortados', 'mercado'];
 const VISUAL_LABELS: OptionOrder = ['A', 'B', 'C', 'D'];
 
@@ -140,7 +139,7 @@ function isQuestionAnswered(
     const rows = ans.structuredRows || [];
     if (rows.length < q.repeatGroup.minRows) return false;
     return rows.every((row) =>
-      Object.values(row).some((v) => String(v ?? '').trim().length >= 2)
+      Object.values(row).some((v) => String(v ?? '').trim().length >= 1)
     );
   }
   if (q.structuredFields) {
@@ -924,12 +923,6 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                 {/* Open Rubric */}
                 {q.type === 'open_rubric' && (
                   <div className="mt-4">
-                    <div className="mb-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500">
-                      <span className="font-medium text-slate-700">Itens obrigatórios:</span>
-                      {(q.rubricCriteria || []).map((c: RubricCriterionKey) => (
-                        <span key={c}>· {RUBRIC_LABELS[c]}</span>
-                      ))}
-                    </div>
                     <textarea
                       rows={5}
                       value={ans?.openText || ''}
@@ -968,11 +961,7 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                             <div
                               key={field.key}
                               className={`min-w-0 ${
-                                field.key === 'motivoERetomada' ||
-                                field.key === 'potencialAbertura' ||
-                                field.key === 'proximoPassoData'
-                                  ? 'sm:col-span-2'
-                                  : ''
+                                field.key === 'proximoPasso' ? 'sm:col-span-2' : ''
                               }`}
                             >
                               <label className="block break-words text-xs font-medium text-slate-700">
@@ -996,9 +985,17 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                               ) : (
                                 <input
                                   type={field.type === 'number' ? 'number' : 'text'}
+                                  min={field.type === 'number' ? 0 : undefined}
                                   value={String(row[field.key] ?? '')}
                                   onChange={(e) =>
-                                    updateRepeatRowField(q.id, rowIdx, field.key, e.target.value)
+                                    updateRepeatRowField(
+                                      q.id,
+                                      rowIdx,
+                                      field.key,
+                                      field.type === 'number' && e.target.value !== ''
+                                        ? Number(e.target.value)
+                                        : e.target.value
+                                    )
                                   }
                                   placeholder={field.placeholder}
                                   className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-800 focus:outline-none"
@@ -1047,9 +1044,25 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                               placeholder={field.placeholder}
                               className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-800 focus:outline-none"
                             />
+                          ) : field.type === 'select' ? (
+                            <select
+                              value={String(val)}
+                              onChange={(e) =>
+                                updateStructuredField(q.id, field.key, e.target.value)
+                              }
+                              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-sky-800 focus:outline-none"
+                            >
+                              <option value="">{field.placeholder}</option>
+                              {field.options?.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
                           ) : (
                             <input
                               type={field.type === 'number' ? 'number' : 'text'}
+                              min={field.type === 'number' ? 0 : undefined}
                               value={String(val)}
                               onChange={(e) =>
                                 updateStructuredField(

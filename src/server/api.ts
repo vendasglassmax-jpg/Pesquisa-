@@ -4,6 +4,7 @@ import {
   MIN_MANAGER_PASSWORD_LENGTH,
   getManagerAuthStatus,
   issueManagerToken,
+  registerInitialManagerPassword,
   requireManagerAuth,
   updateManagerPassword,
   verifyManagerCredentials,
@@ -250,10 +251,33 @@ export function createApiRouter(): Router {
     }
   });
 
-  // Manager authentication routes (no public setup screen; password already configured on server)
+  // Manager authentication routes (one-time setup on first access if unconfigured; locked once set)
   router.get('/manager/auth-status', async (_req, res, next) => {
     try {
       res.json(await getManagerAuthStatus());
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/manager/setup', async (req, res, next) => {
+    try {
+      const status = await getManagerAuthStatus();
+      if (status.configured || status.usingEnvOverride) {
+        res.status(409).json({
+          error: 'A senha inicial do gestor já foi cadastrada. Utilize a tela de login.',
+        });
+        return;
+      }
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const result = await registerInitialManagerPassword(password);
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      const token = await issueManagerToken();
+      const updatedStatus = await getManagerAuthStatus();
+      res.status(201).json({ token, status: updatedStatus });
     } catch (err) {
       next(err);
     }
@@ -264,9 +288,8 @@ export function createApiRouter(): Router {
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
       const status = await getManagerAuthStatus();
       if (!status.configured) {
-        res.status(503).json({
-          error:
-            'Senha do gestor não configurada no servidor. Defina a variável de ambiente MANAGER_PASSWORD com no mínimo 8 caracteres.',
+        res.status(400).json({
+          error: 'Cadastre a senha inicial do gestor no primeiro acesso antes de entrar.',
         });
         return;
       }
