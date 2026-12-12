@@ -1,13 +1,10 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { getManagerAuthRow, saveManagerPasswordHash } from './db.ts';
-
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
-
-function getSessionSecret(): string {
-  const envSecret = process.env.SESSION_SECRET?.trim();
-  return envSecret && envSecret.length >= 16 ? envSecret : EPHEMERAL_SESSION_SECRET;
-}
+import {
+  getManagerAuthRow,
+  getOrCreateSessionSecret,
+  saveManagerPasswordHash,
+} from './db.ts';
 
 export function hashPasswordScrypt(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -30,40 +27,41 @@ function timingSafeEqualString(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) {
-    // Keep constant-time work
     crypto.timingSafeEqual(bufA, bufA);
     return false;
   }
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function getManagerAuthStatus(): {
+export async function getManagerAuthStatus(): Promise<{
   configured: boolean;
   usingEnvOverride: boolean;
-} {
+}> {
   const envPass = process.env.MANAGER_PASSWORD?.trim();
   if (envPass && envPass.length > 0) {
     return { configured: true, usingEnvOverride: true };
   }
-  const row = getManagerAuthRow();
+  const row = await getManagerAuthRow();
   return {
     configured: Boolean(row && row.password_hash),
     usingEnvOverride: false,
   };
 }
 
-export function verifyManagerCredentials(password: string): boolean {
+export async function verifyManagerCredentials(password: string): Promise<boolean> {
   const envPass = process.env.MANAGER_PASSWORD?.trim();
   if (envPass && envPass.length > 0) {
     return timingSafeEqualString(password, envPass);
   }
-  const row = getManagerAuthRow();
+  const row = await getManagerAuthRow();
   if (!row || !row.password_hash) return false;
   return verifyPasswordScrypt(password, row.password_hash);
 }
 
-export function claimInitialManagerPassword(password: string): { ok: boolean; error?: string } {
-  const status = getManagerAuthStatus();
+export async function claimInitialManagerPassword(
+  password: string
+): Promise<{ ok: boolean; error?: string }> {
+  const status = await getManagerAuthStatus();
   if (status.usingEnvOverride || status.configured) {
     return { ok: false, error: 'A senha do gestor já foi configurada anteriormente.' };
   }
@@ -71,15 +69,15 @@ export function claimInitialManagerPassword(password: string): { ok: boolean; er
     return { ok: false, error: 'A senha deve ter entre 4 e 128 caracteres.' };
   }
   const hashed = hashPasswordScrypt(password);
-  saveManagerPasswordHash(hashed);
+  await saveManagerPasswordHash(hashed);
   return { ok: true };
 }
 
-export function updateManagerPassword(
+export async function updateManagerPassword(
   currentPassword: string,
   newPassword: string
-): { ok: boolean; error?: string } {
-  const status = getManagerAuthStatus();
+): Promise<{ ok: boolean; error?: string }> {
+  const status = await getManagerAuthStatus();
   if (status.usingEnvOverride) {
     return {
       ok: false,
@@ -87,35 +85,31 @@ export function updateManagerPassword(
         'A senha está definida pela variável de ambiente MANAGER_PASSWORD no servidor. Altere-a no painel de variáveis de ambiente.',
     };
   }
-  if (!verifyManagerCredentials(currentPassword)) {
+  if (!(await verifyManagerCredentials(currentPassword))) {
     return { ok: false, error: 'Senha atual incorreta.' };
   }
   if (newPassword.length < 4 || newPassword.length > 128) {
     return { ok: false, error: 'A nova senha deve ter entre 4 e 128 caracteres.' };
   }
-  saveManagerPasswordHash(hashPasswordScrypt(newPassword));
+  await saveManagerPasswordHash(hashPasswordScrypt(newPassword));
   return { ok: true };
 }
 
-export function issueManagerToken(): string {
+export async function issueManagerToken(): Promise<string> {
+  const secret = await getOrCreateSessionSecret();
   const exp = Date.now() + 8 * 60 * 60 * 1000; // 8 hours
   const payload = Buffer.from(JSON.stringify({ role: 'manager', exp }), 'utf8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', getSessionSecret())
-    .update(payload)
-    .digest('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-export function verifyManagerToken(token: string): boolean {
+export async function verifyManagerToken(token: string): Promise<boolean> {
   const parts = token.split('.');
   if (parts.length !== 2) return false;
   const [payload, sig] = parts;
   if (!payload || !sig) return false;
-  const expectedSig = crypto
-    .createHmac('sha256', getSessionSecret())
-    .update(payload)
-    .digest('base64url');
+  const secret = await getOrCreateSessionSecret();
+  const expectedSig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
   if (!timingSafeEqualString(sig, expectedSig)) return false;
   try {
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
@@ -135,9 +129,15 @@ export function requireManagerAuth(req: Request, res: Response, next: NextFuncti
     return;
   }
   const token = header.slice('Bearer '.length).trim();
-  if (!verifyManagerToken(token)) {
-    res.status(401).json({ error: 'Sessão expirada ou inválida. Entre novamente como gestor.' });
-    return;
-  }
-  next();
+  verifyManagerToken(token)
+    .then((valid) => {
+      if (!valid) {
+        res.status(401).json({ error: 'Sessão expirada ou inválida. Entre novamente como gestor.' });
+        return;
+      }
+      next();
+    })
+    .catch(() => {
+      res.status(401).json({ error: 'Falha ao validar sessão do gestor.' });
+    });
 }
