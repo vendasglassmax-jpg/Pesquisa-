@@ -9,16 +9,513 @@ import type {
   RubricCriterionKey,
 } from './types.ts';
 
-const VAGUE_PATTERNS = [
-  /^(n[aã]o\s*sei|n[aã]o\s*tenho|nenhum|nenhuma|nada|n\/a|na|-|—|\.+|a\s*definir|em\s*aberto|depois|veremos|sem\s*previs[aã]o)$/i,
+const VAGUE_WHOLE_PATTERNS = [
+  /^(n[aã]o\s*sei(\s+o\s+nome)?|n[aã]o\s*tenho|nenhum|nenhuma|nada|n\/a|na|-|—|\.+|a\s*definir|em\s*aberto|depois|veremos|sem\s*previs[aã]o|em\s*breve|m[eê]s\s+que\s+vem|logo|quando\s+der)$/i,
 ];
+
+const HEDGING_REGEX =
+  /\b(talvez|preciso\s+confirmar|a\s+confirmar|se\s+der|acho\s+que|n[aã]o\s+sei|veremos|depois|em\s+breve|m[eê]s\s+que\s+vem|logo|sem\s+previs[aã]o|a\s+definir|sem\s+data|quando\s+der)\b/i;
+
+const VAGUE_NUMERIC_REGEX =
+  /\b(uns|umas|mais\s+ou\s+menos|aproximadamente|por\s+volta|cerca\s+de|acho\s+que|talvez|por\s+a[ií]|algo\s+em\s+torno)\b/i;
+
+const GENERIC_COMPANY_STOPWORDS = new Set([
+  'um',
+  'uma',
+  'uns',
+  'umas',
+  'o',
+  'a',
+  'os',
+  'as',
+  'de',
+  'da',
+  'do',
+  'dos',
+  'das',
+  'em',
+  'na',
+  'no',
+  'nas',
+  'nos',
+  'para',
+  'por',
+  'com',
+  'e',
+  'ou',
+  'que',
+  'cliente',
+  'clientes',
+  'empresa',
+  'empresas',
+  'construtora',
+  'construtoras',
+  'lajeiro',
+  'lajeiros',
+  'telheiro',
+  'telheiros',
+  'colchoeiro',
+  'colchoeiros',
+  'fabricante',
+  'fabricantes',
+  'obra',
+  'obras',
+  'grande',
+  'grandes',
+  'pequeno',
+  'pequena',
+  'medio',
+  'médio',
+  'media',
+  'média',
+  'local',
+  'locais',
+  'regiao',
+  'região',
+  'cidade',
+  'mercado',
+  'algum',
+  'alguma',
+  'alguns',
+  'algumas',
+  'vario',
+  'vário',
+  'varios',
+  'vários',
+  'varias',
+  'várias',
+  'todo',
+  'toda',
+  'todos',
+  'todas',
+  'outro',
+  'outra',
+  'qualquer',
+  'principal',
+  'principais',
+  'aqui',
+  'daqui',
+  'nao',
+  'não',
+  'sei',
+  'nome',
+  'tem',
+  'tenho',
+  'ainda',
+  'definir',
+  'confirmar',
+  'breve',
+  'depois',
+  'ninguem',
+  'ninguém',
+  'concorrente',
+  'concorrentes',
+  'loja',
+  'lojas',
+  'industria',
+  'indústria',
+  'barato',
+  'baratos',
+  'barata',
+  'baratas',
+  'caro',
+  'caros',
+  'cara',
+  'caras',
+  'bom',
+  'boa',
+  'bons',
+  'boas',
+  'preco',
+  'preço',
+  'precos',
+  'preços',
+  'melhor',
+  'pior',
+  'muito',
+  'muita',
+  'muitos',
+  'muitas',
+  'pouco',
+  'pouca',
+  'poucos',
+  'poucas',
+  'mesmo',
+  'mesma',
+  'ja',
+  'já',
+  'compra',
+  'compram',
+  'comprou',
+  'vende',
+  'vendem',
+  'sempre',
+  'lugar',
+  'lugares',
+  'novo',
+  'nova',
+  'antigo',
+  'antiga',
+  'aqui',
+  'ali',
+]);
+
+const ROLE_STOPWORDS = new Set([
+  'o',
+  'a',
+  'os',
+  'as',
+  'de',
+  'da',
+  'do',
+  'dos',
+  'das',
+  'em',
+  'na',
+  'no',
+  'e',
+  'com',
+  'eng',
+  'engenheiro',
+  'engenheira',
+  'comprador',
+  'compradora',
+  'compras',
+  'suprimentos',
+  'diretor',
+  'diretora',
+  'diretoria',
+  'gerente',
+  'socio',
+  'sócio',
+  'socia',
+  'sócia',
+  'dono',
+  'dona',
+  'proprietario',
+  'proprietário',
+  'proprietaria',
+  'proprietária',
+  'coordenador',
+  'coordenadora',
+  'orcamentista',
+  'orçamentista',
+  'supervisor',
+  'supervisora',
+  'gestor',
+  'gestora',
+  'responsavel',
+  'responsável',
+  'contato',
+  'tomador',
+  'decisao',
+  'decisão',
+  'pessoal',
+  'equipe',
+  'setor',
+  'departamento',
+  'area',
+  'área',
+  'sr',
+  'sra',
+  'obras',
+  'tecnico',
+  'técnico',
+  'tecnica',
+  'técnica',
+  'comercial',
+  'administrativo',
+  'cliente',
+  'clientes',
+  'empresa',
+  'empresas',
+  'construtora',
+  'concorrente',
+  'concorrentes',
+  'nao',
+  'não',
+  'sei',
+  'nome',
+  'talvez',
+  'confirmar',
+  'ainda',
+  'definir',
+  'preciso',
+  'sem',
+  'desconhecido',
+  'ja',
+  'já',
+  'compra',
+  'compram',
+  'comprou',
+  'outro',
+  'outra',
+  'outros',
+  'outras',
+  'sempre',
+  'mesmo',
+  'mesma',
+  'aqui',
+  'bom',
+  'boa',
+  'caro',
+  'barato',
+  'regiao',
+  'região',
+  'cidade',
+]);
+
+const ROLE_INDICATOR_REGEX =
+  /\b(eng\.?|engenheir[oa]|comprador[a]?|diretor[a]?|gerente|suprimentos|s[oó]ci[oa]|propriet[aá]ri[oa]|coordenador[a]?|or[cç]amentista|supervisor[a]?|gestor[a]?|compras|obras|t[eé]cnic[oa]|dono|chefe|respons[aá]vel)\b/i;
 
 function isMeaningfulText(val: unknown, minLen = 3): boolean {
   if (typeof val === 'number') return Number.isFinite(val) && val >= 0;
   if (typeof val !== 'string') return false;
   const trimmed = val.trim();
   if (trimmed.length < minLen) return false;
-  return !VAGUE_PATTERNS.some((re) => re.test(trimmed));
+  return !VAGUE_WHOLE_PATTERNS.some((re) => re.test(trimmed));
+}
+
+function tokenizeWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function checkCompanyName(text: string): { score: number; met: boolean; detail: string } {
+  const trimmed = text.trim();
+  if (!isMeaningfulText(trimmed, 4) || HEDGING_REGEX.test(trimmed)) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Texto vago ou genérico sem nome próprio de cliente/empresa.',
+    };
+  }
+  const tokens = tokenizeWords(trimmed);
+  const specificTokens = tokens.filter(
+    (t) => t.length >= 2 && !GENERIC_COMPANY_STOPWORDS.has(t) && !/^\d+$/.test(t)
+  );
+  if (specificTokens.length === 0 || specificTokens.join('').length < 3) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Faltou informar nome próprio da empresa/cliente (evite termos genéricos).',
+    };
+  }
+  return {
+    score: 1,
+    met: true,
+    detail: `Identificado: ${trimmed.slice(0, 70)}`,
+  };
+}
+
+function checkDecisor(text: string): { score: number; met: boolean; detail: string } {
+  const trimmed = text.trim();
+  if (!isMeaningfulText(trimmed, 4) || HEDGING_REGEX.test(trimmed)) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Sem nome próprio e cargo do decisor ("não sei", "o comprador" ou vago).',
+    };
+  }
+
+  const hasRole = ROLE_INDICATOR_REGEX.test(trimmed);
+  const tokens = tokenizeWords(trimmed);
+  const personNameTokens = tokens.filter(
+    (t) => t.length >= 3 && !ROLE_STOPWORDS.has(t) && !/^\d+$/.test(t)
+  );
+
+  // For open answers containing company + decisor + other prose, ensure there isn't just "pessoal de compras" or "o comprador"
+  if (personNameTokens.length === 0) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Faltou o nome próprio do decisor (citar só "o comprador" ou "compras" vale zero).',
+    };
+  }
+
+  if (!hasRole) {
+    return {
+      score: 0.4,
+      met: false,
+      detail: 'Citou nome sem informar o cargo/função do decisor (ex.: Comprador, Eng., Diretor).',
+    };
+  }
+
+  return {
+    score: 1,
+    met: true,
+    detail: `Decisor e cargo citados: ${trimmed.slice(0, 70)}`,
+  };
+}
+
+function checkNumero(
+  text: string,
+  options?: { isPureNumberInput?: boolean }
+): { score: number; met: boolean; detail: string } {
+  const trimmed = text.trim();
+  if (!isMeaningfulText(trimmed, 1)) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Campo numérico vazio ou genérico ("alguns", "volume bom").',
+    };
+  }
+
+  if (options?.isPureNumberInput) {
+    const num = Number(trimmed.replace(',', '.'));
+    if (!Number.isFinite(num) || num <= 0) {
+      return { score: 0, met: false, detail: 'Valor numérico zerado ou inválido.' };
+    }
+    return { score: 1, met: true, detail: `Número informado: ${trimmed}` };
+  }
+
+  // Strip dates and clock times so dates don't masquerade as volume/price numbers
+  const withoutDates = trimmed
+    .replace(/\b\d{1,2}\/\d{1,2}(\/\d{2,4})?\b/g, ' ')
+    .replace(/\b(dia|at[eé])\s+\d{1,2}\b/gi, ' ')
+    .replace(/\b\d{1,2}:\d{2}\b/g, ' ')
+    .replace(/\b\d{1,2}h(\d{2})?\b/gi, ' ')
+    .replace(/\b(30|60|90)\s+dias\b/gi, ' ');
+
+  const hasDigit = /\d/.test(withoutDates);
+  if (!hasDigit) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Faltou número com unidade (ex.: R$, m², m³, unidades ou %).',
+    };
+  }
+
+  const hasUnit =
+    /(r\$|mil|k\b|m[²2]|m[³3]|metros?|m\s+lineares|unid|unidades?|p[çc]|pe[çc]as?|lajotas?|placas?|pain[eé]is|shafts?|%|visitas?|propostas?|clientes?|ton|kg)/i.test(
+      withoutDates
+    );
+
+  if (VAGUE_NUMERIC_REGEX.test(trimmed)) {
+    return {
+      score: 0.4,
+      met: false,
+      detail: 'Número vago ("uns", "mais ou menos") perde pontuação; informe número objetivo com unidade.',
+    };
+  }
+
+  if (!hasUnit) {
+    return {
+      score: 0.5,
+      met: false,
+      detail: 'Número sem unidade clara (informe R$, m², m³, % ou quantidade de peças).',
+    };
+  }
+
+  return {
+    score: 1,
+    met: true,
+    detail: `Métrica com unidade: ${trimmed.slice(0, 70)}`,
+  };
+}
+
+function checkPrazo(text: string): { score: number; met: boolean; detail: string } {
+  const trimmed = text.trim();
+  if (!isMeaningfulText(trimmed, 3) || HEDGING_REGEX.test(trimmed)) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Prazo vago ou sem confirmação ("em breve", "mês que vem", "talvez", "preciso confirmar").',
+    };
+  }
+
+  // "compra hoje" without date/window is rejected
+  if (/^compra\s+hoje$/i.test(trimmed) || /^hoje$/i.test(trimmed)) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Prazo impreciso ("compra hoje"); informe data ou janela concreta (ex.: até 15/05 ou em 48h).',
+    };
+  }
+
+  const hasConcreteDateOrWindow =
+    /(\b\d{1,2}\/\d{1,2}(\/\d{2,4})?\b|\bdia\s+\d{1,2}\b|\bat[eé]\s+(dia\s+)?\d{1,2}(\/\d{1,2})?\b|\bem\s+\d+\s*(h|horas?|dias?(\s+[uú]teis)?)\b|\b\d+\s*(h|horas?|dias?(\s+[uú]teis)?)\b)/i.test(
+      trimmed
+    );
+
+  if (!hasConcreteDateOrWindow) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Faltou data ou janela concreta (ex.: até 25/05, dia 14/05 ou em 48h).',
+    };
+  }
+
+  return {
+    score: 1,
+    met: true,
+    detail: `Prazo concreto: ${trimmed.slice(0, 70)}`,
+  };
+}
+
+function checkProximoPasso(text: string): { score: number; met: boolean; detail: string } {
+  const trimmed = text.trim();
+  if (!isMeaningfulText(trimmed, 5) || HEDGING_REGEX.test(trimmed)) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Próximo passo vago ou não confirmado ("em breve", "talvez", "preciso confirmar").',
+    };
+  }
+
+  const hasConcreteDateTime =
+    /(\b\d{1,2}\/\d{1,2}(\/\d{2,4})?\b|\bdia\s+\d{1,2}\b|\b\d{1,2}:\d{2}\b|\b\d{1,2}h(\d{2})?\b|\bem\s+\d+\s*dias?\b)/i.test(
+      trimmed
+    );
+
+  const hasActionVerb =
+    /\b(visita|visitar|reuni[aã]o|ligar|liga[cç][aã]o|enviar|apresentar|cotar|cota[cç][aã]o|amostra|homolog|retomar|cobrar|proposta|alinhar|agendar|fechar|entregar|levar|revisar)\b/i.test(
+      trimmed
+    );
+
+  if (!hasConcreteDateTime) {
+    return {
+      score: 0,
+      met: false,
+      detail: 'Faltou data ou horário concreto no próximo passo (ex.: dia 18/05 às 14h).',
+    };
+  }
+
+  if (!hasActionVerb && trimmed.length < 18) {
+    return {
+      score: 0.4,
+      met: false,
+      detail: 'Informe a ação comercial específica além da data (ex.: visitar, enviar proposta, ligar).',
+    };
+  }
+
+  return {
+    score: 1,
+    met: true,
+    detail: `Próximo passo datado: ${trimmed.slice(0, 70)}`,
+  };
+}
+
+function runCriterionCheck(
+  criterion: RubricCriterionKey,
+  text: string,
+  options?: { isPureNumberInput?: boolean }
+): { score: number; met: boolean; detail: string } {
+  switch (criterion) {
+    case 'nome':
+      return checkCompanyName(text);
+    case 'decisor':
+      return checkDecisor(text);
+    case 'numero':
+      return checkNumero(text, options);
+    case 'prazo':
+      return checkPrazo(text);
+    case 'proximoPasso':
+      return checkProximoPasso(text);
+  }
 }
 
 function combineAnswerText(answer: QuestionAnswerPayload | undefined): string {
@@ -44,128 +541,299 @@ function combineAnswerText(answer: QuestionAnswerPayload | undefined): string {
   return parts.join(' | ');
 }
 
-function evaluateCriterionInText(
-  criterion: RubricCriterionKey,
-  fullText: string,
-  question: QuestionDefinition,
+function evaluateOpenRubricQuestion(
+  q: QuestionDefinition,
   answer: QuestionAnswerPayload | undefined
-): { met: boolean; detail: string } {
-  const normalized = fullText.trim();
-  if (!normalized || normalized.length < 10) {
-    return { met: false, detail: 'Resposta vazia ou insuficiente para comprovar este item.' };
+): { score: number; rubricBreakdown: RubricBreakdown[]; missingRubricItems: string[] } {
+  const criteria = q.rubricCriteria || ['nome', 'decisor', 'numero', 'prazo', 'proximoPasso'];
+  const text = (answer?.openText || '').trim();
+
+  if (!text || text.length < 12) {
+    const breakdown: RubricBreakdown[] = criteria.map((criterion) => ({
+      criterion,
+      label: RUBRIC_LABELS[criterion],
+      met: false,
+      detail: 'Resposta vazia ou insuficiente.',
+    }));
+    return {
+      score: 0,
+      rubricBreakdown: breakdown,
+      missingRubricItems: breakdown.map((b) => b.label),
+    };
   }
 
-  // If structured fields or repeatGroup exist, inspect fields tagged with this criterion first
-  const taggedFieldKeys: string[] = [];
-  if (question.structuredFields) {
-    for (const f of question.structuredFields) {
-      if (f.rubricTag === criterion) taggedFieldKeys.push(f.key);
+  // In open text, check whether the answer passes each criterion across sentences/clauses
+  const clauses = text
+    .split(/[|\n.;·]+/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  const rubricBreakdown: RubricBreakdown[] = [];
+  let totalPoints = 0;
+
+  for (const criterion of criteria) {
+    let best = runCriterionCheck(criterion, text);
+    for (const clause of clauses) {
+      const res = runCriterionCheck(criterion, clause);
+      if (res.score > best.score) {
+        best = res;
+      }
     }
+    totalPoints += best.score;
+    rubricBreakdown.push({
+      criterion,
+      label: RUBRIC_LABELS[criterion],
+      met: best.met,
+      detail: best.detail,
+    });
   }
-  if (question.repeatGroup) {
-    for (const f of question.repeatGroup.fields) {
-      if (f.rubricTag === criterion) taggedFieldKeys.push(f.key);
+
+  const score = Number(((totalPoints / criteria.length) * 10).toFixed(1));
+  const missingRubricItems = rubricBreakdown.filter((r) => !r.met).map((r) => r.label);
+  return { score, rubricBreakdown, missingRubricItems };
+}
+
+function evaluateRepeatGroupQuestion(
+  q: QuestionDefinition,
+  answer: QuestionAnswerPayload | undefined
+): { score: number; rubricBreakdown: RubricBreakdown[]; missingRubricItems: string[] } {
+  const criteria = q.rubricCriteria || ['nome', 'decisor', 'numero', 'prazo', 'proximoPasso'];
+  const repeat = q.repeatGroup!;
+  const rows = answer?.structuredRows || [];
+
+  const rubricBreakdown: RubricBreakdown[] = [];
+  let totalCriterionPoints = 0;
+
+  for (const criterion of criteria) {
+    const taggedFields = repeat.fields.filter((f) => f.rubricTag === criterion);
+    if (taggedFields.length === 0) {
+      const combined = combineAnswerText(answer);
+      const res = runCriterionCheck(criterion, combined);
+      totalCriterionPoints += res.score;
+      rubricBreakdown.push({
+        criterion,
+        label: RUBRIC_LABELS[criterion],
+        met: res.met,
+        detail: res.detail,
+      });
+      continue;
+    }
+
+    if (rows.length === 0) {
+      rubricBreakdown.push({
+        criterion,
+        label: RUBRIC_LABELS[criterion],
+        met: false,
+        detail: 'Nenhum registro preenchido.',
+      });
+      continue;
+    }
+
+    const rowResults = rows.map((row) => {
+      const fieldText = taggedFields
+        .map((f) => String(row[f.key] ?? '').trim())
+        .filter(Boolean)
+        .join(' · ');
+      return runCriterionCheck(criterion, fieldText);
+    });
+
+    const denominator = Math.max(repeat.minRows, rows.length);
+    const sumRowScores = rowResults.reduce((acc, r) => acc + r.score, 0);
+    const avgScore = sumRowScores / denominator;
+    totalCriterionPoints += avgScore;
+
+    const passedRows = rowResults.filter((r) => r.met).length;
+    const met = passedRows >= repeat.minRows && avgScore >= 0.75;
+    const firstFailure = rowResults.find((r) => !r.met);
+
+    rubricBreakdown.push({
+      criterion,
+      label: RUBRIC_LABELS[criterion],
+      met,
+      detail: met
+        ? `${passedRows}/${denominator} registros atenderam ao critério.`
+        : `${passedRows}/${denominator} válidos. ${firstFailure?.detail || ''}`.trim(),
+    });
+  }
+
+  let score = Number(((totalCriterionPoints / criteria.length) * 10).toFixed(1));
+
+  // Special enforcement for Q22: Agendas com o Diretor
+  if (q.id === 'mer_agenda_diretor') {
+    const confirmedValidAgendas = rows.filter((row) => {
+      const confirmStatus = String(row.confirmacaoStatus ?? '').trim();
+      const isConfirmed = confirmStatus === 'Confirmada com o decisor';
+      const hasEmpresa = checkCompanyName(String(row.empresa ?? '')).met;
+      const hasDecisor = checkDecisor(String(row.pessoaCargo ?? '')).met;
+      const hasDataHora = checkProximoPasso(String(row.dataHora ?? '')).met;
+      const hasNumero = checkNumero(String(row.potencialAbertura ?? '')).score >= 0.4;
+      return isConfirmed && hasEmpresa && hasDecisor && hasDataHora && hasNumero;
+    }).length;
+
+    if (confirmedValidAgendas === 0) {
+      score = Math.min(score, 3.0);
+    } else if (confirmedValidAgendas === 1) {
+      score = Math.min(score, 4.5);
     }
   }
 
-  let focusedText = normalized;
-  if (taggedFieldKeys.length > 0 && answer) {
-    const extracted: string[] = [];
-    if (answer.structuredData) {
-      for (const k of taggedFieldKeys) {
-        const val = answer.structuredData[k];
-        if (val !== undefined && val !== null && String(val).trim() !== '') {
-          extracted.push(String(val).trim());
-        }
-      }
+  // Special enforcement for Q20: Cobertura de Lajeiros, Telhas e Colchões
+  if (q.id === 'mer_cobertura_segmentos' && rows.length > 0) {
+    const weakStatusCount = rows.filter((row) => {
+      const st = String(row.statusCobertura ?? '');
+      return st === 'Não sei quem é' || st === 'Conheço e nunca visitei';
+    }).length;
+    const weakRatio = weakStatusCount / rows.length;
+    if (weakRatio > 0.5) {
+      score = Number((score * 0.65).toFixed(1));
+    } else if (weakRatio > 0) {
+      score = Number((score * 0.85).toFixed(1));
     }
-    if (question.repeatGroup && answer.structuredRows && answer.structuredRows.length > 0) {
-      let rowsWithValue = 0;
-      for (const row of answer.structuredRows) {
-        let rowHit = false;
-        for (const k of taggedFieldKeys) {
-          const val = row[k];
-          if (isMeaningfulText(val, k.includes('volume') || k.includes('potencial') ? 1 : 3)) {
-            extracted.push(String(val).trim());
-            rowHit = true;
-          }
-        }
-        if (rowHit) rowsWithValue += 1;
-      }
-      const minExpected = question.repeatGroup.minRows;
-      if (rowsWithValue < minExpected && criterion === 'nome') {
-        return {
-          met: false,
-          detail: `Preenchido apenas ${rowsWithValue} de ${minExpected} registros mínimos com nome válido.`,
-        };
-      }
-    }
-    if (extracted.length === 0) {
-      return { met: false, detail: 'Campo específico não preenchido com dado verificável.' };
-    }
-    focusedText = extracted.join(' · ');
   }
 
-  if (!isMeaningfulText(focusedText, 2)) {
-    return { met: false, detail: 'Preenchimento genérico ("a definir", "não sei" ou vazio).' };
+  const missingRubricItems = rubricBreakdown.filter((r) => !r.met).map((r) => r.label);
+  return { score, rubricBreakdown, missingRubricItems };
+}
+
+function evaluateRotinaNumeros(
+  q: QuestionDefinition,
+  answer: QuestionAnswerPayload | undefined
+): { score: number; rubricBreakdown: RubricBreakdown[]; missingRubricItems: string[] } {
+  const data = answer?.structuredData || {};
+  const visitas = Number(data.visitasSemana) || 0;
+  const propQtd = Number(data.propostasAbertasQtd) || 0;
+  const propValor = Number(data.propostasAbertasValor) || 0;
+  const ativos = Number(data.clientesAtivos) || 0;
+  const parados = Number(data.clientesParados) || 0;
+  const budget = Number(data.budgetRegiao) || 0;
+
+  // 1) Operational routine quality (0 to 5 points)
+  let kpiPoints = 0;
+  if (visitas >= 10) kpiPoints += 1.25;
+  else if (visitas >= 6) kpiPoints += 0.75;
+  else if (visitas >= 3) kpiPoints += 0.3;
+
+  if (propQtd >= 6) kpiPoints += 1.0;
+  else if (propQtd >= 3) kpiPoints += 0.5;
+  else if (propQtd >= 2) kpiPoints += 0.15;
+
+  if (budget > 0) {
+    kpiPoints += 0.5;
+    const ratio = propValor / budget;
+    if (ratio >= 0.5) kpiPoints += 1.25;
+    else if (ratio >= 0.25) kpiPoints += 0.65;
+    else if (ratio >= 0.1) kpiPoints += 0.2;
   }
 
-  switch (criterion) {
-    case 'nome': {
-      // Must look like a concrete client/company name (at least 4 chars, not generic plural alone)
-      const genericOnly = /^(clientes?|construtoras?|lajeiros?|v[aá]rios|alguns|todos|mercado)$/i.test(
-        focusedText.trim()
-      );
-      if (genericOnly || focusedText.trim().length < 4) {
-        return { met: false, detail: 'Faltou citar o nome específico da empresa/cliente.' };
-      }
-      return { met: true, detail: `Identificado: ${focusedText.slice(0, 70)}` };
-    }
-    case 'decisor': {
-      const hasRoleOrName =
-        /(\beng\.?|\bengenheir|\bcomprador|\bdiretor|\bs[oó]cio|\bgerente|\bsuprimentos|\bsr\.|\bsra\.|[A-ZÁÉÍÓÚÂÊÔÃÕÇ][a-záéíóúâêôãõç]{2,})/i.test(
-          focusedText
-        ) && focusedText.trim().length >= 4;
-      if (!hasRoleOrName) {
-        return { met: false, detail: 'Faltou nomear o comprador, engenheiro ou tomador de decisão.' };
-      }
-      return { met: true, detail: `Decisor citado: ${focusedText.slice(0, 70)}` };
-    }
-    case 'numero': {
-      const hasNumber = /\d/.test(focusedText);
-      if (!hasNumber) {
-        return { met: false, detail: 'Faltou número objetivo (volume, m², m³, R$, % ou quantidade).' };
-      }
-      return { met: true, detail: `Métrica informada: ${focusedText.slice(0, 70)}` };
-    }
-    case 'prazo': {
-      const hasTimeframe =
-        /(\d{1,2}\/\d{1,2}|\d+\s*(dias?|horas?|semanas?|mes(es)?)|amanh[aã]|hoje|sexta|segunda|ter[cç]a|quarta|quinta|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro|janeiro|fevereiro|mar[cç]o|abril|at[eé]\s+\d|mensal|imediato|48h|24h|30|60|90|fechar|negocia)/i.test(
-          focusedText
-        );
-      if (!hasTimeframe) {
-        return { met: false, detail: 'Faltou definir prazo claro ou janela de fechamento.' };
-      }
-      return { met: true, detail: `Prazo definido: ${focusedText.slice(0, 70)}` };
-    }
-    case 'proximoPasso': {
-      const hasDateOrSchedule =
-        /(\d{1,2}\/\d{1,2}|amanh[aã]|hoje\s+às|\d{1,2}h|\d{1,2}:\d{2}|dia\s+\d{1,2}|semana\s+que\s+vem|segunda|ter[cç]a|quarta|quinta|sexta|em\s+\d+\s+dias?)/i.test(
-          focusedText
-        );
-      const hasAction =
-        /(visita|reuni[aã]o|ligar|enviar|apresentar|cotar|cota[cç][aã]o|amostra|homolog|retomar|cobrar|proposta|alinhar|agendar|fechar|procurar|contato)/i.test(
-          focusedText
-        );
-      if (!hasDateOrSchedule || (!hasAction && focusedText.length < 10)) {
-        return {
-          met: false,
-          detail: 'Faltou próximo passo concreto acompanhado de data/horário específico.',
-        };
-      }
-      return { met: true, detail: `Próximo passo datado: ${focusedText.slice(0, 70)}` };
-    }
+  if (ativos >= 10 && ativos >= parados) kpiPoints += 1.0;
+  else if (ativos >= 6) kpiPoints += 0.5;
+  else if (ativos >= 3 && ativos >= parados) kpiPoints += 0.2;
+
+  const kpiHealthy = kpiPoints >= 3.5;
+
+  // 2) Principal proposal qualitative rubric (0 to 5 points)
+  const nomeCheck = checkCompanyName(String(data.focoCliente ?? ''));
+  const decisorCheck = checkDecisor(String(data.focoDecisor ?? ''));
+  const prazoCheck = checkPrazo(String(data.focoPrazo ?? ''));
+  const passoCheck = checkProximoPasso(String(data.focoProximoPasso ?? ''));
+
+  const proposalScore =
+    ((nomeCheck.score + decisorCheck.score + prazoCheck.score + passoCheck.score) / 4) * 5;
+
+  const totalScore = Number(Math.min(10, kpiPoints + proposalScore).toFixed(1));
+
+  const rubricBreakdown: RubricBreakdown[] = [
+    {
+      criterion: 'nome',
+      label: RUBRIC_LABELS.nome,
+      met: nomeCheck.met,
+      detail: nomeCheck.detail,
+    },
+    {
+      criterion: 'decisor',
+      label: RUBRIC_LABELS.decisor,
+      met: decisorCheck.met,
+      detail: decisorCheck.detail,
+    },
+    {
+      criterion: 'numero',
+      label: 'Números operacionais (visitas, pipeline vs budget, ativos)',
+      met: kpiHealthy,
+      detail: kpiHealthy
+        ? `Ritmo consistente (${visitas} visitas/sem, ${propQtd} propostas, ${ativos} ativos).`
+        : `Números fracos na rotina (${visitas} visitas/sem, ${propQtd} prop., R$ ${propValor} vs budget R$ ${budget}, ${ativos} ativos / ${parados} parados).`,
+    },
+    {
+      criterion: 'prazo',
+      label: RUBRIC_LABELS.prazo,
+      met: prazoCheck.met,
+      detail: prazoCheck.detail,
+    },
+    {
+      criterion: 'proximoPasso',
+      label: RUBRIC_LABELS.proximoPasso,
+      met: passoCheck.met,
+      detail: passoCheck.detail,
+    },
+  ];
+
+  const missingRubricItems = rubricBreakdown.filter((r) => !r.met).map((r) => r.label);
+  return { score: totalScore, rubricBreakdown, missingRubricItems };
+}
+
+function evaluateFlatStructuredQuestion(
+  q: QuestionDefinition,
+  answer: QuestionAnswerPayload | undefined
+): { score: number; rubricBreakdown: RubricBreakdown[]; missingRubricItems: string[] } {
+  if (q.id === 'mer_rotina_numeros') {
+    return evaluateRotinaNumeros(q, answer);
   }
+
+  const criteria = q.rubricCriteria || ['nome', 'decisor', 'numero', 'prazo', 'proximoPasso'];
+  const fields = q.structuredFields || [];
+  const data = answer?.structuredData || {};
+
+  const rubricBreakdown: RubricBreakdown[] = [];
+  let totalPoints = 0;
+
+  for (const criterion of criteria) {
+    const tagged = fields.filter((f) => f.rubricTag === criterion);
+    if (tagged.length === 0) {
+      const combined = combineAnswerText(answer);
+      const res = runCriterionCheck(criterion, combined);
+      totalPoints += res.score;
+      rubricBreakdown.push({
+        criterion,
+        label: RUBRIC_LABELS[criterion],
+        met: res.met,
+        detail: res.detail,
+      });
+      continue;
+    }
+
+    const fieldResults = tagged.map((f) =>
+      runCriterionCheck(criterion, String(data[f.key] ?? ''), {
+        isPureNumberInput: f.type === 'number',
+      })
+    );
+    const avg = fieldResults.reduce((acc, r) => acc + r.score, 0) / fieldResults.length;
+    totalPoints += avg;
+    const allMet = fieldResults.every((r) => r.met);
+    const firstFailure = fieldResults.find((r) => !r.met);
+
+    rubricBreakdown.push({
+      criterion,
+      label: RUBRIC_LABELS[criterion],
+      met: allMet,
+      detail: allMet
+        ? fieldResults[0].detail
+        : firstFailure?.detail || 'Campo incompleto ou genérico.',
+    });
+  }
+
+  const score = Number(((totalPoints / criteria.length) * 10).toFixed(1));
+  const missingRubricItems = rubricBreakdown.filter((r) => !r.met).map((r) => r.label);
+  return { score, rubricBreakdown, missingRubricItems };
 }
 
 export function evaluateSubmission(
@@ -206,41 +874,12 @@ export function evaluateSubmission(
       };
     }
 
-    // Open rubric or structured market question
-    const criteria: RubricCriterionKey[] = q.rubricCriteria || [
-      'nome',
-      'decisor',
-      'numero',
-      'prazo',
-      'proximoPasso',
-    ];
-    const combined = combineAnswerText(answer);
-    const rubricBreakdown: RubricBreakdown[] = criteria.map((criterion) => {
-      const res = evaluateCriterionInText(criterion, combined, q, answer);
-      return {
-        criterion,
-        label: RUBRIC_LABELS[criterion],
-        met: res.met,
-        detail: res.detail,
-      };
-    });
-
-    const metCount = rubricBreakdown.filter((r) => r.met).length;
-    let score = Number(((metCount / criteria.length) * 10).toFixed(1));
-
-    // Additional completeness check for structured repeat rows (e.g., all 3 largest clients or coverage rows)
-    if (q.repeatGroup && answer?.structuredRows) {
-      const expectedRows = q.repeatGroup.minRows;
-      const nonEmptyRows = answer.structuredRows.filter((row) =>
-        Object.values(row).some((v) => isMeaningfulText(v, 2))
-      ).length;
-      if (nonEmptyRows < expectedRows) {
-        const ratio = Math.max(0.25, nonEmptyRows / expectedRows);
-        score = Number((score * ratio).toFixed(1));
-      }
-    }
-
-    const missingRubricItems = rubricBreakdown.filter((r) => !r.met).map((r) => r.label);
+    const graded =
+      q.type === 'open_rubric'
+        ? evaluateOpenRubricQuestion(q, answer)
+        : q.repeatGroup
+          ? evaluateRepeatGroupQuestion(q, answer)
+          : evaluateFlatStructuredQuestion(q, answer);
 
     return {
       questionId: q.id,
@@ -248,13 +887,13 @@ export function evaluateSubmission(
       topicTag: q.topicTag,
       title: q.title,
       type: q.type,
-      score,
+      score: graded.score,
       maxScore: 10,
       expectedAnswer: effectiveExpected,
       explanation: q.explanation,
       needsValidation: Boolean(q.needsValidation && !override?.validatedByManager),
-      rubricBreakdown,
-      missingRubricItems,
+      rubricBreakdown: graded.rubricBreakdown,
+      missingRubricItems: graded.missingRubricItems,
     };
   });
 

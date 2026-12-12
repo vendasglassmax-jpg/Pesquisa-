@@ -2,12 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { QUESTIONS } from '../shared/questions.ts';
+import { PRESET_SELLERS, QUESTIONS } from '../shared/questions.ts';
 import type {
   ActionPlanItem,
   QuestionAnswerPayload,
   QuestionEvaluationResult,
   QuestionValidationOverride,
+  RetakeAuthorization,
   SubmissionRecord,
 } from '../shared/types.ts';
 
@@ -22,6 +23,18 @@ function isNetlifyEnvironment(): boolean {
   );
 }
 
+export function normalizeSellerKey(sellerId: string, sellerName: string): string {
+  if (sellerId && sellerId !== 'outro') {
+    return sellerId.trim().toLowerCase();
+  }
+  return `custom:${sellerName
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')}`;
+}
+
 function getDefaultInitialPlans(now: string): ActionPlanItem[] {
   return [
     {
@@ -30,7 +43,7 @@ function getDefaultInitialPlans(now: string): ActionPlanItem[] {
       sellerName: 'Todo o time (8 vendedores)',
       gapTopic: 'Construtivos: Moldura (resina elastomérica vs 1F), Shaft (vs drywall) e Monopainel',
       actionDescription:
-        'Workshop técnico prático com amostras físicas de Moldura, Shaft e Monopainel + simulação de quebra de objeção ("EPS é isopor e pega fogo" — NBR 11752 Classe F) para elevar base técnica de 3 para 6.',
+        'Workshop técnico prático com amostras físicas de Moldura, Shaft e Monopainel + simulação de quebra de objeção ("EPS é isopor e pega fogo" — NBR 11752 Classe F) para elevar base técnica de ~3 para 6.',
       responsible: 'Gestor Comercial + Engenharia Thermo-Iso',
       deadline: '15 dias após fechamento da rodada',
       currentStage: 'nota_3',
@@ -42,10 +55,10 @@ function getDefaultInitialPlans(now: string): ActionPlanItem[] {
       scope: 'team',
       sellerName: 'Todo o time (8 vendedores)',
       gapTopic:
-        'Recortados de Bataguaçu: 7 linhas (Lajota, Placas, Colchão, Telha, IsoBaldrame, GeoSolution)',
+        'Recortados de Bataguassu: 7 linhas (Lajota, Placas, Colchão, Telha, IsoBaldrame, GeoSolution)',
       actionDescription:
         'Treinamento focado por vertical (Lajeiros, Perfiladoras de Telha e Colchoeiros) com matriz de aplicação, densidade e argumento de custo total vs substituto.',
-      responsible: 'Gestor Comercial + Unidade Bataguaçu',
+      responsible: 'Gestor Comercial + Unidade Bataguassu',
       deadline: '25 dias após fechamento da rodada',
       currentStage: 'meta_6',
       status: 'pendente',
@@ -56,9 +69,9 @@ function getDefaultInitialPlans(now: string): ActionPlanItem[] {
       scope: 'team',
       sellerName: 'Todo o time (8 vendedores)',
       gapTopic:
-        'Mercado e carteira: régua de 5 pontos (nome, decisor, número, prazo, próximo passo)',
+        'Mercado e carteira: régua de 5 pontos (empresa, decisor + cargo, número com unidade, prazo concreto e próximo passo datado)',
       actionDescription:
-        'Revisão semanal 1:1 de funil exigindo 100% dos lajeiros, telheiros e colchoeiros visitados, 3 maiores contas mapeadas com decisor e agenda qualificada para visita da diretoria (meta nota 7–8).',
+        'Revisão semanal 1:1 de funil exigindo 100% dos lajeiros, telheiros e colchoeiros visitados, top 3 contas mapeadas com decisor e pelo menos 2 agendas confirmadas para visita da diretoria (meta nota 7–8).',
       responsible: 'Gestor Comercial + Vendedores Regionais',
       deadline: 'Reavaliação oficial em 45 dias',
       currentStage: 'meta_7_8',
@@ -110,7 +123,14 @@ async function getSqliteDb(): Promise<DatabaseSync> {
           score_recortados REAL NOT NULL,
           score_mercado REAL NOT NULL,
           score_geral REAL NOT NULL,
-          manager_notes TEXT NOT NULL DEFAULT ''
+          manager_notes TEXT NOT NULL DEFAULT '',
+          is_test_simulation INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS retake_authorizations (
+          seller_key TEXT PRIMARY KEY,
+          seller_name TEXT NOT NULL,
+          authorized_at TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS action_plans (
@@ -145,6 +165,12 @@ async function getSqliteDb(): Promise<DatabaseSync> {
           value TEXT NOT NULL
         );
       `);
+
+      // Safe schema migration for existing DBs without is_test_simulation column
+      const cols = db.prepare('PRAGMA table_info(submissions)').all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === 'is_test_simulation')) {
+        db.exec('ALTER TABLE submissions ADD COLUMN is_test_simulation INTEGER NOT NULL DEFAULT 0;');
+      }
 
       const existingPlansCount = db
         .prepare('SELECT COUNT(*) as total FROM action_plans')
@@ -250,6 +276,7 @@ function mapSubmissionRow(row: {
   score_mercado: number;
   score_geral: number;
   manager_notes: string;
+  is_test_simulation?: number;
 }): SubmissionRecord {
   return {
     id: row.id,
@@ -267,6 +294,7 @@ function mapSubmissionRow(row: {
     scoreMercado: row.score_mercado,
     scoreGeral: row.score_geral,
     managerNotes: row.manager_notes || '',
+    isTestSimulation: Boolean(row.is_test_simulation),
   };
 }
 
@@ -357,7 +385,9 @@ export async function getQuestionValidationOverrides(): Promise<
     const store = await getNetlifyStore();
     const { blobs } = await store.list({ prefix: 'question_validations/' });
     const entries = await Promise.all(
-      blobs.map((b) => store.get(b.key, { type: 'json' }) as Promise<QuestionValidationOverride | null>)
+      blobs.map(
+        (b) => store.get(b.key, { type: 'json' }) as Promise<QuestionValidationOverride | null>
+      )
     );
     const map: Record<string, QuestionValidationOverride> = {};
     for (const item of entries) {
@@ -438,7 +468,10 @@ export async function upsertQuestionValidation(override: {
 export async function insertSubmission(record: SubmissionRecord): Promise<void> {
   if (isNetlifyEnvironment()) {
     const store = await getNetlifyStore();
-    await store.setJSON(`submissions/${record.id}`, record);
+    await store.setJSON(`submissions/${record.id}`, {
+      ...record,
+      isTestSimulation: Boolean(record.isTestSimulation),
+    });
     return;
   }
 
@@ -449,8 +482,8 @@ export async function insertSubmission(record: SubmissionRecord): Promise<void> 
       started_at, submitted_at, duration_seconds,
       answers_json, evaluation_json,
       score_construtivos, score_recortados, score_mercado, score_geral,
-      manager_notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      manager_notes, is_test_simulation
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     record.id,
     record.sellerId,
@@ -466,7 +499,8 @@ export async function insertSubmission(record: SubmissionRecord): Promise<void> 
     record.scoreRecortados,
     record.scoreMercado,
     record.scoreGeral,
-    record.managerNotes
+    record.managerNotes,
+    record.isTestSimulation ? 1 : 0
   );
 }
 
@@ -514,7 +548,8 @@ export async function updateSubmissionCalibration(
     scoreMercado: number;
     scoreGeral: number;
   },
-  managerNotes: string
+  managerNotes: string,
+  isTestSimulation?: boolean
 ): Promise<SubmissionRecord | null> {
   if (isNetlifyEnvironment()) {
     const existing = await getSubmissionById(id);
@@ -527,6 +562,10 @@ export async function updateSubmissionCalibration(
       scoreMercado: scores.scoreMercado,
       scoreGeral: scores.scoreGeral,
       managerNotes,
+      isTestSimulation:
+        typeof isTestSimulation === 'boolean'
+          ? isTestSimulation
+          : Boolean(existing.isTestSimulation),
       status: 'calibrated',
     };
     const store = await getNetlifyStore();
@@ -535,6 +574,11 @@ export async function updateSubmissionCalibration(
   }
 
   const db = await getSqliteDb();
+  const existing = await getSubmissionById(id);
+  if (!existing) return null;
+  const nextIsTest =
+    typeof isTestSimulation === 'boolean' ? isTestSimulation : Boolean(existing.isTestSimulation);
+
   const info = db
     .prepare(`
       UPDATE submissions
@@ -543,7 +587,8 @@ export async function updateSubmissionCalibration(
           score_recortados = ?,
           score_mercado = ?,
           score_geral = ?,
-          manager_notes = ?
+          manager_notes = ?,
+          is_test_simulation = ?
       WHERE id = ?
     `)
     .run(
@@ -553,6 +598,7 @@ export async function updateSubmissionCalibration(
       scores.scoreMercado,
       scores.scoreGeral,
       managerNotes,
+      nextIsTest ? 1 : 0,
       id
     );
   if (Number(info.changes) === 0) return null;
@@ -573,6 +619,99 @@ export async function deleteSubmissionById(id: string): Promise<boolean> {
   return Number(info.changes) > 0;
 }
 
+// ============================================================================
+// RETAKE AUTHORIZATIONS & DUPLICATE SUBMISSION LOCK
+// ============================================================================
+export async function listRetakeAuthorizations(): Promise<RetakeAuthorization[]> {
+  if (isNetlifyEnvironment()) {
+    const store = await getNetlifyStore();
+    const { blobs } = await store.list({ prefix: 'retake_authorizations/' });
+    const items = await Promise.all(
+      blobs.map((b) => store.get(b.key, { type: 'json' }) as Promise<RetakeAuthorization | null>)
+    );
+    return items.filter((item): item is RetakeAuthorization => Boolean(item && item.sellerKey));
+  }
+
+  const db = await getSqliteDb();
+  const rows = db
+    .prepare('SELECT seller_key, seller_name, authorized_at FROM retake_authorizations')
+    .all() as Array<{ seller_key: string; seller_name: string; authorized_at: string }>;
+  return rows.map((r) => ({
+    sellerKey: r.seller_key,
+    sellerName: r.seller_name,
+    authorizedAt: r.authorized_at,
+  }));
+}
+
+export async function authorizeSellerRetake(
+  sellerKey: string,
+  sellerName: string
+): Promise<RetakeAuthorization> {
+  const item: RetakeAuthorization = {
+    sellerKey,
+    sellerName,
+    authorizedAt: new Date().toISOString(),
+  };
+
+  if (isNetlifyEnvironment()) {
+    const store = await getNetlifyStore();
+    await store.setJSON(`retake_authorizations/${encodeURIComponent(sellerKey)}`, item);
+    return item;
+  }
+
+  const db = await getSqliteDb();
+  db.prepare(`
+    INSERT INTO retake_authorizations (seller_key, seller_name, authorized_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(seller_key) DO UPDATE SET
+      seller_name = excluded.seller_name,
+      authorized_at = excluded.authorized_at
+  `).run(sellerKey, sellerName, item.authorizedAt);
+  return item;
+}
+
+export async function consumeSellerRetake(sellerKey: string): Promise<void> {
+  if (isNetlifyEnvironment()) {
+    const store = await getNetlifyStore();
+    await store.delete(`retake_authorizations/${encodeURIComponent(sellerKey)}`);
+    return;
+  }
+
+  const db = await getSqliteDb();
+  db.prepare('DELETE FROM retake_authorizations WHERE seller_key = ?').run(sellerKey);
+}
+
+export async function isSellerLocked(sellerId: string, sellerName: string): Promise<boolean> {
+  const key = normalizeSellerKey(sellerId, sellerName);
+  const [subs, retakes] = await Promise.all([listSubmissions(), listRetakeAuthorizations()]);
+  if (retakes.some((r) => r.sellerKey === key)) {
+    return false;
+  }
+  return subs.some((s) => {
+    if (s.isTestSimulation) return false;
+    return normalizeSellerKey(s.sellerId, s.sellerName) === key;
+  });
+}
+
+export async function getLockedPresetSellerIds(): Promise<string[]> {
+  const [subs, retakes] = await Promise.all([listSubmissions(), listRetakeAuthorizations()]);
+  const retakeSet = new Set(retakes.map((r) => r.sellerKey));
+  const presetIds = new Set(
+    PRESET_SELLERS.filter((s) => !s.isCustomOption).map((s) => s.id)
+  );
+  const locked = new Set<string>();
+  for (const sub of subs) {
+    if (sub.isTestSimulation) continue;
+    if (presetIds.has(sub.sellerId) && !retakeSet.has(sub.sellerId)) {
+      locked.add(sub.sellerId);
+    }
+  }
+  return Array.from(locked);
+}
+
+// ============================================================================
+// ACTION PLANS
+// ============================================================================
 export async function listActionPlans(): Promise<ActionPlanItem[]> {
   if (isNetlifyEnvironment()) {
     const store = await getNetlifyStore();

@@ -6,10 +6,11 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  Lock,
   Plus,
+  RotateCcw,
   Send,
   Trash2,
-  XCircle,
 } from 'lucide-react';
 import { BLOCK_CONFIG, PRESET_SELLERS, RUBRIC_LABELS } from '../shared/questions.ts';
 import type {
@@ -18,22 +19,70 @@ import type {
   QuestionDefinition,
   RubricCriterionKey,
   SellerPreset,
-  SubmissionRecord,
+  SubmissionReceipt,
 } from '../shared/types.ts';
 
 interface SellerAssessmentProps {
   onSubmitted?: () => void;
 }
 
-type PublicQuestion = Omit<QuestionDefinition, 'correctOptionId' | 'expectedAnswer' | 'explanation'>;
+type PublicQuestion = Omit<
+  QuestionDefinition,
+  | 'correctOptionId'
+  | 'expectedAnswer'
+  | 'explanation'
+  | 'needsValidation'
+  | 'validationNote'
+  | 'sourceReference'
+>;
+
+type OptionOrder = Array<'A' | 'B' | 'C' | 'D'>;
 
 interface ExamMetaResponse {
   sellers: SellerPreset[];
   blocks: typeof BLOCK_CONFIG;
   questions: PublicQuestion[];
+  lockedSellerIds?: string[];
+  estimatedTimeLabel?: string;
 }
 
+interface SavedDraft {
+  step: 'intro' | 'exam';
+  selectedSellerId: string;
+  customName: string;
+  customRegion: string;
+  startedAt: string;
+  elapsedSeconds: number;
+  activeBlock: BlockId;
+  answers: Record<string, QuestionAnswerPayload>;
+  optionOrders: Record<string, OptionOrder>;
+  savedAt: string;
+}
+
+const DRAFT_STORAGE_KEY = 'thermo_iso_assessment_draft_v2';
 const BLOCK_ORDER: BlockId[] = ['construtivos', 'recortados', 'mercado'];
+const VISUAL_LABELS: OptionOrder = ['A', 'B', 'C', 'D'];
+
+function shuffleOptionOrder(): OptionOrder {
+  const arr: OptionOrder = ['A', 'B', 'C', 'D'];
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+function createOptionOrders(questions: PublicQuestion[]): Record<string, OptionOrder> {
+  const map: Record<string, OptionOrder> = {};
+  for (const q of questions) {
+    if (q.type === 'mcq') {
+      map[q.id] = shuffleOptionOrder();
+    }
+  }
+  return map;
+}
 
 function createDefaultRow(q: PublicQuestion): Record<string, string | number> {
   const row: Record<string, string | number> = {};
@@ -67,6 +116,20 @@ function buildInitialAnswers(questions: PublicQuestion[]): Record<string, Questi
   return initial;
 }
 
+function mergeAnswersWithSchema(
+  questions: PublicQuestion[],
+  saved: Record<string, QuestionAnswerPayload> | undefined
+): Record<string, QuestionAnswerPayload> {
+  const base = buildInitialAnswers(questions);
+  if (!saved) return base;
+  for (const q of questions) {
+    if (saved[q.id]) {
+      base[q.id] = saved[q.id];
+    }
+  }
+  return base;
+}
+
 function isQuestionAnswered(
   q: PublicQuestion,
   ans: QuestionAnswerPayload | undefined
@@ -87,11 +150,25 @@ function isQuestionAnswered(
   return Boolean(ans.openText && ans.openText.trim().length >= 10);
 }
 
+function loadDraftFromStorage(): SavedDraft | null {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedDraft;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps) {
   const [loadingMeta, setLoadingMeta] = useState(true);
   const [metaError, setMetaError] = useState('');
   const [sellers, setSellers] = useState<SellerPreset[]>(PRESET_SELLERS);
   const [questions, setQuestions] = useState<PublicQuestion[]>([]);
+  const [lockedSellerIds, setLockedSellerIds] = useState<string[]>([]);
+  const [estimatedTimeLabel, setEstimatedTimeLabel] = useState('20 a 30 minutos');
 
   const [step, setStep] = useState<'intro' | 'exam' | 'result'>('intro');
   const [selectedSellerId, setSelectedSellerId] = useState('');
@@ -99,12 +176,16 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
   const [customRegion, setCustomRegion] = useState('');
   const [startedAt, setStartedAt] = useState('');
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [customLocked, setCustomLocked] = useState(false);
 
   const [activeBlock, setActiveBlock] = useState<BlockId>('construtivos');
   const [answers, setAnswers] = useState<Record<string, QuestionAnswerPayload>>({});
+  const [optionOrders, setOptionOrders] = useState<Record<string, OptionOrder>>({});
+  const [restoredDraftNotice, setRestoredDraftNotice] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
-  const [submissionResult, setSubmissionResult] = useState<SubmissionRecord | null>(null);
+  const [receipt, setReceipt] = useState<SubmissionReceipt | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -118,9 +199,35 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
       })
       .then((data) => {
         if (!active) return;
+        const loadedQuestions = data.questions || [];
+        const lockedIds = data.lockedSellerIds || [];
         setSellers(data.sellers || PRESET_SELLERS);
-        setQuestions(data.questions || []);
-        setAnswers(buildInitialAnswers(data.questions || []));
+        setQuestions(loadedQuestions);
+        setLockedSellerIds(lockedIds);
+        if (data.estimatedTimeLabel) setEstimatedTimeLabel(data.estimatedTimeLabel);
+
+        const draft = loadDraftFromStorage();
+        if (draft && draft.selectedSellerId && !lockedIds.includes(draft.selectedSellerId)) {
+          setSelectedSellerId(draft.selectedSellerId);
+          setCustomName(draft.customName || '');
+          setCustomRegion(draft.customRegion || '');
+          setStartedAt(draft.startedAt || '');
+          setElapsedSeconds(Number(draft.elapsedSeconds) || 0);
+          setActiveBlock(draft.activeBlock || 'construtivos');
+          setAnswers(mergeAnswersWithSchema(loadedQuestions, draft.answers));
+          setOptionOrders(
+            draft.optionOrders && Object.keys(draft.optionOrders).length > 0
+              ? draft.optionOrders
+              : createOptionOrders(loadedQuestions)
+          );
+          if (draft.step === 'exam') {
+            setStep('exam');
+            setRestoredDraftNotice(true);
+          }
+        } else {
+          setAnswers(buildInitialAnswers(loadedQuestions));
+          setOptionOrders(createOptionOrders(loadedQuestions));
+        }
       })
       .catch((err) => {
         if (!active) return;
@@ -136,6 +243,41 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
     };
   }, []);
 
+  // Auto-save progress cleanly to localStorage so mobile app switching or reload preserves everything
+  useEffect(() => {
+    if (loadingMeta || questions.length === 0 || step === 'result') return;
+    if (!selectedSellerId && step === 'intro') return;
+    try {
+      const draft: SavedDraft = {
+        step,
+        selectedSellerId,
+        customName,
+        customRegion,
+        startedAt,
+        elapsedSeconds,
+        activeBlock,
+        answers,
+        optionOrders,
+        savedAt: new Date().toISOString(),
+      };
+      window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }, [
+    loadingMeta,
+    questions.length,
+    step,
+    selectedSellerId,
+    customName,
+    customRegion,
+    startedAt,
+    elapsedSeconds,
+    activeBlock,
+    answers,
+    optionOrders,
+  ]);
+
   useEffect(() => {
     if (step !== 'exam') return;
     const timer = window.setInterval(() => {
@@ -148,6 +290,29 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
     () => sellers.find((s) => s.id === selectedSellerId),
     [sellers, selectedSellerId]
   );
+
+  const isSelectedSellerLocked = useMemo(() => {
+    if (!selectedPreset) return false;
+    if (selectedPreset.isCustomOption) return customLocked;
+    return lockedSellerIds.includes(selectedPreset.id);
+  }, [selectedPreset, lockedSellerIds, customLocked]);
+
+  // Live check for custom seller name duplicate lock
+  useEffect(() => {
+    if (!selectedPreset?.isCustomOption || customName.trim().length < 2) {
+      setCustomLocked(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      fetch(
+        `/api/seller-lock-status?sellerId=outro&sellerName=${encodeURIComponent(customName.trim())}`
+      )
+        .then((r) => r.json())
+        .then((d: { locked?: boolean }) => setCustomLocked(Boolean(d.locked)))
+        .catch(() => setCustomLocked(false));
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [selectedPreset?.isCustomOption, customName]);
 
   const questionsByBlock = useMemo(() => {
     const grouped: Record<BlockId, PublicQuestion[]> = {
@@ -171,7 +336,23 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
     };
   }, [questions, answers]);
 
-  const handleStartExam = () => {
+  const handleResetDraft = () => {
+    try {
+      window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    setAnswers(buildInitialAnswers(questions));
+    setOptionOrders(createOptionOrders(questions));
+    setStartedAt('');
+    setElapsedSeconds(0);
+    setActiveBlock('construtivos');
+    setRestoredDraftNotice(false);
+    setSubmitError('');
+    setStep('intro');
+  };
+
+  const handleStartExam = async () => {
     setSubmitError('');
     if (!selectedPreset) {
       setSubmitError('Selecione seu nome na lista de vendedores antes de começar.');
@@ -181,12 +362,23 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
       setSubmitError('Preencha seu nome completo e a região de atuação.');
       return;
     }
+    if (isSelectedSellerLocked) {
+      setSubmitError(
+        'Este vendedor já respondeu e registrou a avaliação. Peça ao gestor para liberar uma nova aplicação na Área do Gestor.'
+      );
+      return;
+    }
     if (questions.length === 0) {
       setSubmitError('As questões ainda estão sendo carregadas. Aguarde um instante.');
       return;
     }
-    setStartedAt(new Date().toISOString());
-    setElapsedSeconds(0);
+
+    // Fresh shuffled order if starting clean
+    if (!startedAt) {
+      setOptionOrders(createOptionOrders(questions));
+      setStartedAt(new Date().toISOString());
+      setElapsedSeconds(0);
+    }
     setActiveBlock('construtivos');
     setStep('exam');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -276,7 +468,7 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
 
     if (unansweredCount > 0) {
       setSubmitError(
-        `Ainda há ${unansweredCount} questão(ões) incompleta(s). Revise todos os 3 blocos antes de finalizar para não zerar na régua.`
+        `Ainda há ${unansweredCount} questão(ões) incompleta(s). Revise os 3 blocos antes de finalizar.`
       );
       return;
     }
@@ -303,12 +495,24 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
         }),
       });
 
-      const data = (await res.json()) as { submission?: SubmissionRecord; error?: string };
-      if (!res.ok || !data.submission) {
-        throw new Error(data.error || 'Erro ao gravar avaliação no servidor.');
+      const data = (await res.json()) as { receipt?: SubmissionReceipt; error?: string };
+      if (!res.ok || !data.receipt) {
+        throw new Error(data.error || 'Erro ao registrar avaliação no servidor.');
       }
 
-      setSubmissionResult(data.submission);
+      // Clear local draft & mark preset seller locked locally
+      try {
+        window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+      if (!selectedPreset?.isCustomOption && selectedSellerId) {
+        setLockedSellerIds((prev) =>
+          prev.includes(selectedSellerId) ? prev : [...prev, selectedSellerId]
+        );
+      }
+
+      setReceipt(data.receipt);
       setStep('result');
       onSubmitted?.();
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -327,9 +531,9 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
 
   if (loadingMeta) {
     return (
-      <div className="mx-auto max-w-4xl px-4 py-12">
-        <div className="rounded-xl border border-slate-200 bg-white p-8">
-          <div className="h-6 w-64 animate-pulse rounded bg-slate-200" />
+      <div className="mx-auto max-w-4xl px-3 py-10 sm:px-6">
+        <div className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8">
+          <div className="h-6 w-56 animate-pulse rounded bg-slate-200" />
           <div className="mt-4 h-4 w-full animate-pulse rounded bg-slate-100" />
           <div className="mt-2 h-4 w-3/4 animate-pulse rounded bg-slate-100" />
         </div>
@@ -339,7 +543,7 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
 
   if (metaError) {
     return (
-      <div className="mx-auto max-w-2xl px-4 py-12">
+      <div className="mx-auto max-w-2xl px-3 py-10 sm:px-6">
         <div className="rounded-xl border border-red-200 bg-red-50 p-6 text-sm text-red-800">
           <p className="font-semibold">Erro ao carregar a avaliação</p>
           <p className="mt-1">{metaError}</p>
@@ -349,40 +553,39 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
   }
 
   // =========================================================================
-  // STEP 1: IDENTIFICAÇÃO E INSTRUÇÕES (SEM LOGIN)
+  // STEP 1: IDENTIFICAÇÃO E INSTRUÇÕES
   // =========================================================================
   if (step === 'intro') {
     return (
-      <section className="mx-auto max-w-5xl px-4 py-8 sm:px-6 lg:py-12">
-        <div className="grid gap-8 lg:grid-cols-12 lg:items-start">
-          <div className="lg:col-span-7">
+      <section className="mx-auto max-w-5xl px-3 py-6 sm:px-6 sm:py-10">
+        <div className="grid gap-6 lg:grid-cols-12 lg:items-start lg:gap-8">
+          <div className="min-w-0 lg:col-span-7">
             <p className="text-xs font-medium text-sky-800">
-              Diagnóstico Comercial e Técnico · Ciclo Anual
+              Diagnóstico Comercial e Técnico · Tempo estimado: {estimatedTimeLabel}
             </p>
-            <h1 className="mt-2 text-balance text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
+            <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-4xl">
               Avaliação dos Vendedores — Thermo-Iso
             </h1>
-            <p className="mt-4 text-base leading-relaxed text-slate-600">
-              Esta avaliação mede de forma objetiva o domínio técnico das linhas construtivas e de
-              recortados de Bataguaçu, além do controle real sobre clientes, decisores e oportunidades
-              da sua região. Basta selecionar seu nome e responder aos 3 blocos — sem necessidade de
-              login.
+            <p className="mt-3 text-sm leading-relaxed text-slate-600 sm:text-base">
+              Esta avaliação mede o domínio técnico das linhas construtivas e de recortados de
+              Bataguassu, além do controle real sobre carteira, decisores e oportunidades na sua
+              região. Seu preenchimento é salvo automaticamente no dispositivo durante a prova.
             </p>
 
-            <div className="mt-8 border-t border-slate-200 pt-6">
+            <div className="mt-6 border-t border-slate-200 pt-5">
               <h2 className="text-sm font-semibold text-slate-900">
-                Estrutura da prova e composição da nota (0 a 10)
+                Estrutura dos 3 blocos e pesos na avaliação (24 questões)
               </h2>
-              <div className="mt-4 divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+              <div className="mt-3 divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
                 {BLOCK_ORDER.map((bId) => {
                   const b = BLOCK_CONFIG[bId];
                   const count = questionsByBlock[bId].length;
                   return (
                     <div
                       key={b.id}
-                      className="flex items-center justify-between gap-4 px-4 py-3.5"
+                      className="flex flex-wrap items-center justify-between gap-2 px-4 py-3.5"
                     >
-                      <div>
+                      <div className="min-w-0 flex-1">
                         <p className="text-sm font-semibold text-slate-900">{b.title}</p>
                         <p className="text-xs text-slate-500">{b.subtitle}</p>
                       </div>
@@ -396,41 +599,40 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
               </div>
             </div>
 
-            <div className="mt-6 rounded-xl border border-slate-200 bg-white p-5">
-              <h3 className="text-sm font-semibold text-slate-900">
-                Regras de aplicação e régua de correção
-              </h3>
+            <div className="mt-5 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+              <h3 className="text-sm font-semibold text-slate-900">Orientações de preenchimento</h3>
               <ul className="mt-3 space-y-2 text-sm text-slate-600">
                 <li>
-                  1. Realize em horário combinado e <strong>sem consulta aos sites</strong> durante as
-                  questões técnicas de produto.
+                  1. Reserve de <strong>{estimatedTimeLabel}</strong> e responda{' '}
+                  <strong>sem consulta aos sites</strong> durante as questões técnicas de produto.
                 </li>
                 <li>
-                  2. Nas questões abertas e de mercado, evite respostas genéricas. A régua exige{' '}
+                  2. Nas questões de mercado e casos práticos, informe dados objetivos:{' '}
                   <strong>
-                    nome do cliente, comprador/engenheiro decisor, número/volume, prazo e próximo passo
-                    datado
+                    nome real da empresa, nome e cargo do decisor, número com unidade, prazo com data
+                    e próximo passo datado
                   </strong>
                   .
                 </li>
                 <li>
-                  3. Ao finalizar o envio, você visualizará imediatamente sua nota por bloco e a
-                  correção comentada questão a questão.
+                  3. Cada vendedor pode enviar apenas uma avaliação por rodada; caso precise refazer,
+                  solicite liberação ao gestor.
                 </li>
               </ul>
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-5">
+          <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 sm:p-6 lg:col-span-5">
             <h2 className="text-lg font-bold text-slate-900">Identificação do Vendedor</h2>
             <p className="mt-1 text-sm text-slate-500">
               Selecione seu nome na lista (ou escolha Outro para informar nome e região) e inicie a
-              avaliação diretamente.
+              avaliação.
             </p>
 
-            <div className="mt-5 space-y-2">
+            <div className="mt-4 space-y-2">
               {sellers.map((seller) => {
                 const active = selectedSellerId === seller.id;
+                const locked = !seller.isCustomOption && lockedSellerIds.includes(seller.id);
                 return (
                   <button
                     key={seller.id}
@@ -439,21 +641,34 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                       setSelectedSellerId(seller.id);
                       setSubmitError('');
                     }}
-                    className={`flex min-h-[44px] w-full items-center justify-between rounded-lg border px-4 py-2.5 text-left transition-colors ${
+                    className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
                       active
-                        ? 'border-sky-700 bg-sky-50/70 text-slate-900'
-                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                        ? locked
+                          ? 'border-amber-500 bg-amber-50/70 text-slate-900'
+                          : 'border-sky-700 bg-sky-50/70 text-slate-900'
+                        : locked
+                          ? 'border-slate-200 bg-slate-50 text-slate-500 hover:border-slate-300'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
                     }`}
                   >
-                    <span className="text-sm font-semibold">{seller.name}</span>
-                    <span className="text-xs text-slate-500">{seller.region}</span>
+                    <span className="min-w-0 truncate text-sm font-semibold">{seller.name}</span>
+                    <span className="shrink-0 text-right text-xs text-slate-500">
+                      {locked ? (
+                        <span className="inline-flex items-center gap-1 font-medium text-amber-700">
+                          <Lock className="h-3 w-3" />
+                          Já enviada
+                        </span>
+                      ) : (
+                        seller.region
+                      )}
+                    </span>
                   </button>
                 );
               })}
             </div>
 
             {selectedPreset?.isCustomOption && (
-              <div className="mt-4 space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+              <div className="mt-4 space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 sm:p-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700">
                     Nome completo do vendedor
@@ -481,6 +696,16 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
               </div>
             )}
 
+            {isSelectedSellerLocked && (
+              <div className="mt-4 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+                <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                <span>
+                  Este vendedor já concluiu e enviou sua avaliação. Para evitar envios duplicados,
+                  uma nova aplicação só pode ser feita após autorização na Área do Gestor.
+                </span>
+              </div>
+            )}
+
             {submitError && (
               <div className="mt-4 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -490,8 +715,9 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
 
             <button
               type="button"
+              disabled={isSelectedSellerLocked}
               onClick={handleStartExam}
-              className="mt-6 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-lg bg-sky-800 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-sky-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-800"
+              className="mt-5 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-lg bg-sky-800 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-sky-900 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
             >
               <span>Iniciar Avaliação Agora</span>
               <ArrowRight className="h-4 w-4" />
@@ -503,52 +729,82 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
   }
 
   // =========================================================================
-  // STEP 2: QUESTIONÁRIO POR BLOCOS
+  // STEP 2: QUESTIONÁRIO POR BLOCOS (COM AUTO-SAVE E PROGRESSO POR BLOCO)
   // =========================================================================
   if (step === 'exam') {
     const activeQuestions = questionsByBlock[activeBlock];
     const activeBlockIdx = BLOCK_ORDER.indexOf(activeBlock);
     const activeBlockMeta = BLOCK_CONFIG[activeBlock];
+    const activeBlockDone = activeQuestions.filter((q) =>
+      isQuestionAnswered(q, answers[q.id])
+    ).length;
     const sellerDisplayName = selectedPreset?.isCustomOption
       ? `${customName} (${customRegion})`
       : `${selectedPreset?.name} (${selectedPreset?.region})`;
 
     return (
-      <section className="mx-auto max-w-5xl px-4 py-6 sm:px-6 lg:py-8">
+      <section className="mx-auto max-w-5xl px-3 py-5 sm:px-6 sm:py-8">
+        {restoredDraftNotice && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900">
+            <span>
+              Seu rascunho em andamento foi recuperado automaticamente neste dispositivo.
+            </span>
+            <button
+              type="button"
+              onClick={() => setRestoredDraftNotice(false)}
+              className="font-semibold underline"
+            >
+              Entendi
+            </button>
+          </div>
+        )}
+
         {/* Identification + Progress bar */}
-        <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5 sm:p-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
               <p className="text-xs text-slate-500">
-                Vendedor identificado · Sem consulta ao site na prova de produto
+                Tempo estimado: {estimatedTimeLabel} · Progresso salvo automaticamente
               </p>
-              <h1 className="mt-0.5 text-lg font-bold text-slate-900">{sellerDisplayName}</h1>
+              <h1 className="mt-0.5 truncate text-base font-bold text-slate-900 sm:text-lg">
+                {sellerDisplayName}
+              </h1>
             </div>
-            <div className="flex items-center gap-5 font-mono text-xs tabular-nums text-slate-600">
+            <div className="flex flex-wrap items-center justify-between gap-3 font-mono text-xs tabular-nums text-slate-600 sm:justify-end">
               <span className="flex items-center gap-1.5">
                 <Clock className="h-3.5 w-3.5 text-slate-400" />
                 {formatTimer(elapsedSeconds)}
               </span>
               <span>
-                Respondidas: <strong className="text-slate-900">{progressStats.answered}</strong> /{' '}
+                Total: <strong className="text-slate-900">{progressStats.answered}</strong> /{' '}
                 {progressStats.total} ({progressStats.pct}%)
               </span>
+              <button
+                type="button"
+                onClick={handleResetDraft}
+                className="inline-flex items-center gap-1 font-sans text-xs font-medium text-slate-500 hover:text-slate-800"
+                title="Voltar e trocar vendedor ou reiniciar rascunho"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Trocar
+              </button>
             </div>
           </div>
 
-          <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+          <div className="mt-3.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
             <div
               className="h-full bg-sky-800 transition-all duration-200"
               style={{ width: `${progressStats.pct}%` }}
             />
           </div>
 
-          {/* Segmented block selector */}
-          <div className="mt-4 grid gap-2 sm:grid-cols-3">
+          {/* Segmented block selector with individual per-block progress */}
+          <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
             {BLOCK_ORDER.map((bId) => {
               const b = BLOCK_CONFIG[bId];
               const list = questionsByBlock[bId];
               const done = list.filter((q) => isQuestionAnswered(q, answers[q.id])).length;
+              const blockPct = list.length > 0 ? Math.round((done / list.length) * 100) : 0;
               const isActive = activeBlock === bId;
               return (
                 <button
@@ -558,16 +814,26 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                     setActiveBlock(bId);
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
-                  className={`flex min-h-[44px] items-center justify-between rounded-lg border px-3.5 py-2 text-left transition-colors ${
+                  className={`flex min-h-[52px] flex-col justify-between rounded-lg border px-3 py-2.5 text-left transition-colors ${
                     isActive
                       ? 'border-sky-800 bg-sky-50 text-slate-900'
                       : 'border-slate-200 bg-slate-50/60 text-slate-600 hover:bg-slate-100'
                   }`}
                 >
-                  <span className="truncate text-xs font-semibold">{b.title}</span>
-                  <span className="ml-2 shrink-0 font-mono text-xs tabular-nums text-slate-500">
-                    {done}/{list.length} · {b.weightLabel}
-                  </span>
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <span className="min-w-0 truncate text-xs font-semibold">{b.title}</span>
+                    <span className="shrink-0 font-mono text-xs tabular-nums text-slate-600">
+                      {done}/{list.length}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className={`h-full transition-all ${
+                        done === list.length ? 'bg-emerald-600' : 'bg-sky-700'
+                      }`}
+                      style={{ width: `${blockPct}%` }}
+                    />
+                  </div>
                 </button>
               );
             })}
@@ -576,32 +842,42 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
 
         {/* Active block header */}
         <div className="mt-6 flex flex-wrap items-end justify-between gap-2 border-b border-slate-200 pb-3">
-          <div>
-            <h2 className="text-xl font-bold text-slate-900">{activeBlockMeta.title}</h2>
-            <p className="mt-0.5 text-sm text-slate-500">{activeBlockMeta.subtitle}</p>
+          <div className="min-w-0">
+            <h2 className="text-lg font-bold text-slate-900 sm:text-xl">{activeBlockMeta.title}</h2>
+            <p className="mt-0.5 text-xs text-slate-500 sm:text-sm">{activeBlockMeta.subtitle}</p>
           </div>
-          <span className="font-mono text-xs font-medium text-slate-500 tabular-nums">
-            Peso na nota geral: {activeBlockMeta.weightLabel}
+          <span className="font-mono text-xs font-medium text-slate-600 tabular-nums">
+            Bloco: {activeBlockDone}/{activeQuestions.length} respondidas · Peso{' '}
+            {activeBlockMeta.weightLabel}
           </span>
         </div>
 
         {/* Questions list */}
-        <div className="mt-6 space-y-6">
+        <div className="mt-5 space-y-5">
           {activeQuestions.map((q) => {
             const ans = answers[q.id];
             const answered = isQuestionAnswered(q, ans);
+            const shuffledIds = optionOrders[q.id] || VISUAL_LABELS;
+            const orderedOptions =
+              q.options && q.options.length === 4
+                ? shuffledIds
+                    .map((origId) => q.options!.find((o) => o.id === origId))
+                    .filter((o): o is NonNullable<typeof o> => Boolean(o))
+                : q.options || [];
 
             return (
               <article
                 key={q.id}
-                className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6"
+                className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-                  <span>
+                  <span className="min-w-0 break-words">
                     Questão {q.order} de {questions.length} · {q.topicTag}
                   </span>
                   <span
-                    className={`font-medium ${answered ? 'text-emerald-700' : 'text-amber-700'}`}
+                    className={`shrink-0 font-medium ${
+                      answered ? 'text-emerald-700' : 'text-amber-700'
+                    }`}
                   >
                     {answered ? 'Preenchida' : 'Pendente'}
                   </span>
@@ -610,17 +886,18 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                 <h3 className="mt-2 text-base font-bold text-slate-900 sm:text-lg">{q.title}</h3>
                 <p className="mt-2 text-sm leading-relaxed text-slate-700">{q.prompt}</p>
 
-                {/* MCQ */}
-                {q.type === 'mcq' && q.options && (
+                {/* MCQ with shuffled order per application */}
+                {q.type === 'mcq' && orderedOptions.length > 0 && (
                   <div className="mt-4 space-y-2.5">
-                    {q.options.map((opt) => {
+                    {orderedOptions.map((opt, visualIdx) => {
                       const selected = ans?.selectedOptionId === opt.id;
+                      const visualLetter = VISUAL_LABELS[visualIdx] || opt.id;
                       return (
                         <button
                           key={opt.id}
                           type="button"
                           onClick={() => updateMcq(q.id, opt.id)}
-                          className={`flex min-h-[48px] w-full items-start gap-3 rounded-lg border p-3.5 text-left transition-colors ${
+                          className={`flex min-h-[48px] w-full items-start gap-3 rounded-lg border p-3 text-left transition-colors sm:p-3.5 ${
                             selected
                               ? 'border-sky-800 bg-sky-50/70 text-slate-900'
                               : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
@@ -633,9 +910,11 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                                 : 'border border-slate-300 bg-slate-50 text-slate-600'
                             }`}
                           >
-                            {opt.id}
+                            {visualLetter}
                           </span>
-                          <span className="text-sm leading-relaxed">{opt.text}</span>
+                          <span className="min-w-0 break-words text-sm leading-relaxed">
+                            {opt.text}
+                          </span>
                         </button>
                       );
                     })}
@@ -645,8 +924,8 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                 {/* Open Rubric */}
                 {q.type === 'open_rubric' && (
                   <div className="mt-4">
-                    <div className="mb-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
-                      <span className="font-medium text-slate-700">Régua obrigatória:</span>
+                    <div className="mb-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500">
+                      <span className="font-medium text-slate-700">Itens obrigatórios:</span>
                       {(q.rubricCriteria || []).map((c: RubricCriterionKey) => (
                         <span key={c}>· {RUBRIC_LABELS[c]}</span>
                       ))}
@@ -656,20 +935,20 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                       value={ans?.openText || ''}
                       onChange={(e) => updateOpenText(q.id, e.target.value)}
                       placeholder={q.openPlaceholder}
-                      className="w-full rounded-lg border border-slate-300 bg-white p-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-800 focus:outline-none"
+                      className="w-full rounded-lg border border-slate-300 bg-white p-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-800 focus:outline-none sm:p-3.5"
                     />
                   </div>
                 )}
 
-                {/* Structured Market Repeat Group */}
+                {/* Structured Market Repeat Group (360px safe) */}
                 {q.type === 'structured_market' && q.repeatGroup && (
                   <div className="mt-4 space-y-4">
                     {(ans?.structuredRows || []).map((row, rowIdx) => (
                       <div
                         key={rowIdx}
-                        className="rounded-lg border border-slate-200 bg-slate-50/60 p-4"
+                        className="rounded-lg border border-slate-200 bg-slate-50/60 p-3 sm:p-4"
                       >
-                        <div className="mb-3 flex items-center justify-between">
+                        <div className="mb-3 flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold text-slate-800">
                             {q.repeatGroup!.rowLabel} #{rowIdx + 1}
                           </span>
@@ -677,26 +956,26 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                             <button
                               type="button"
                               onClick={() => removeRepeatRow(q, rowIdx)}
-                              className="flex items-center gap-1 text-xs font-medium text-red-700 hover:text-red-800"
+                              className="flex min-h-[36px] items-center gap-1 text-xs font-medium text-red-700 hover:text-red-800"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                               Remover
                             </button>
                           )}
                         </div>
-                        <div className="grid gap-3 sm:grid-cols-2">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                           {q.repeatGroup!.fields.map((field) => (
                             <div
                               key={field.key}
-                              className={
+                              className={`min-w-0 ${
                                 field.key === 'motivoERetomada' ||
                                 field.key === 'potencialAbertura' ||
                                 field.key === 'proximoPassoData'
                                   ? 'sm:col-span-2'
                                   : ''
-                              }
+                              }`}
                             >
-                              <label className="block text-xs font-medium text-slate-700">
+                              <label className="block break-words text-xs font-medium text-slate-700">
                                 {field.label}
                               </label>
                               {field.type === 'select' ? (
@@ -735,7 +1014,7 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                       <button
                         type="button"
                         onClick={() => addRepeatRow(q)}
-                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                       >
                         <Plus className="h-3.5 w-3.5" />
                         Adicionar {q.repeatGroup.rowLabel}
@@ -744,15 +1023,18 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
                   </div>
                 )}
 
-                {/* Structured Market Flat Fields */}
+                {/* Structured Market Flat Fields (360px safe) */}
                 {q.type === 'structured_market' && q.structuredFields && (
-                  <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
                     {q.structuredFields.map((field) => {
                       const val = ans?.structuredData?.[field.key] ?? '';
                       const isWide = field.type === 'textarea';
                       return (
-                        <div key={field.key} className={isWide ? 'sm:col-span-2' : ''}>
-                          <label className="block text-xs font-medium text-slate-700">
+                        <div
+                          key={field.key}
+                          className={`min-w-0 ${isWide ? 'sm:col-span-2' : ''}`}
+                        >
+                          <label className="block break-words text-xs font-medium text-slate-700">
                             {field.label}
                           </label>
                           {field.type === 'textarea' ? (
@@ -843,202 +1125,70 @@ export default function SellerAssessment({ onSubmitted }: SellerAssessmentProps)
   }
 
   // =========================================================================
-  // STEP 3: RESULTADO PERGUNTA A PERGUNTA
+  // STEP 3: CONFIRMAÇÃO LIMPA (SEM NOTA E SEM GABARITO PARA NÃO VAZAR)
   // =========================================================================
-  if (!submissionResult) return null;
+  if (!receipt) return null;
 
   return (
-    <section className="mx-auto max-w-5xl px-4 py-8 sm:px-6 lg:py-10">
+    <section className="mx-auto max-w-2xl px-3 py-10 sm:px-6 sm:py-16">
       <div className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8">
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-6">
+        <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700">
+          <CheckCircle2 className="h-5 w-5" />
+          <span>Envio confirmado</span>
+        </div>
+
+        <h1 className="mt-3 text-2xl font-bold tracking-tight text-slate-900">
+          Avaliação registrada com sucesso
+        </h1>
+        <p className="mt-2 text-sm leading-relaxed text-slate-600">
+          Obrigado, <strong>{receipt.sellerName}</strong> ({receipt.region}). Suas respostas foram
+          enviadas e gravadas para avaliação do gestor comercial e da diretoria.
+        </p>
+
+        <div className="mt-6 grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm sm:grid-cols-2">
           <div>
-            <div className="flex items-center gap-2 text-xs font-medium text-emerald-700">
-              <ClipboardCheck className="h-4 w-4" />
-              <span>Avaliação registrada com sucesso</span>
-            </div>
-            <h1 className="mt-2 text-2xl font-bold text-slate-900 sm:text-3xl">
-              Resultado Detalhado — {submissionResult.sellerName}
-            </h1>
-            <p className="mt-1 text-sm text-slate-500">
-              Região: {submissionResult.region} · Enviado em{' '}
-              {new Date(submissionResult.submittedAt).toLocaleString('pt-BR')} · Duração:{' '}
-              {Math.max(1, Math.round(submissionResult.durationSeconds / 60))} min
-            </p>
+            <span className="block text-xs text-slate-500">Data e hora do envio</span>
+            <strong className="font-mono text-slate-900 tabular-nums">
+              {new Date(receipt.submittedAt).toLocaleString('pt-BR')}
+            </strong>
           </div>
-
-          <div className="rounded-xl border border-slate-200 bg-slate-50 px-5 py-4 text-right font-mono tabular-nums">
-            <span className="block text-xs text-slate-500">Nota Geral Ponderada</span>
-            <span
-              className={`text-3xl font-bold ${
-                submissionResult.scoreGeral >= 7
-                  ? 'text-emerald-700'
-                  : submissionResult.scoreGeral >= 6
-                    ? 'text-sky-800'
-                    : 'text-red-700'
-              }`}
-            >
-              {submissionResult.scoreGeral.toFixed(1)}
-            </span>
-            <span className="text-sm text-slate-500"> / 10</span>
+          <div>
+            <span className="block text-xs text-slate-500">Tempo decorrido</span>
+            <strong className="font-mono text-slate-900 tabular-nums">
+              {formatTimer(receipt.durationSeconds)} (
+              {Math.max(1, Math.round(receipt.durationSeconds / 60))} min)
+            </strong>
           </div>
         </div>
 
-        {/* Block score strip */}
-        <div className="mt-6 grid gap-4 sm:grid-cols-3">
-          {[
-            {
-              title: 'Construtivos',
-              weight: '25%',
-              score: submissionResult.scoreConstrutivos,
-            },
-            {
-              title: 'Recortados Bataguaçu',
-              weight: '25%',
-              score: submissionResult.scoreRecortados,
-            },
-            {
-              title: 'Mercado e Carteira',
-              weight: '50%',
-              score: submissionResult.scoreMercado,
-            },
-          ].map((b) => (
-            <div key={b.title} className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
-              <div className="flex items-center justify-between text-xs text-slate-500">
-                <span>{b.title}</span>
-                <span className="font-mono">Peso {b.weight}</span>
-              </div>
-              <div className="mt-2 flex items-baseline justify-between font-mono tabular-nums">
-                <span className="text-2xl font-bold text-slate-900">{b.score.toFixed(1)}</span>
-                <span
-                  className={`text-xs font-semibold ${
-                    b.score >= 6 ? 'text-emerald-700' : 'text-red-700'
-                  }`}
-                >
-                  {b.score >= 6 ? 'Meta >= 6 atingida' : 'Abaixo de 6,0'}
-                </span>
-              </div>
-            </div>
-          ))}
+        <div className="mt-5 flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 text-xs text-slate-600">
+          <ClipboardCheck className="mt-0.5 h-4 w-4 shrink-0 text-sky-800" />
+          <span>
+            O gabarito comentado e a análise das notas ficam disponíveis exclusivamente na Área do
+            Gestor para devolutiva individual com a equipe.
+          </span>
         </div>
-      </div>
 
-      {/* Question-by-question feedback */}
-      <div className="mt-8 space-y-4">
-        <h2 className="text-lg font-bold text-slate-900">
-          Gabarito Comentado e Régua Pergunta a Pergunta
-        </h2>
-        {submissionResult.evaluations.map((ev, index) => {
-          const isGood = ev.score >= 6;
-          return (
-            <article
-              key={ev.questionId}
-              className="rounded-xl border border-slate-200 bg-white p-5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs text-slate-500">
-                  <span>Questão {index + 1}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{ev.topicTag}</span>
-                  {ev.needsValidation && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-medium text-amber-700">
-                        Item sujeito à validação técnica do gestor
-                      </span>
-                    </>
-                  )}
-                </div>
-                <div className="flex items-center gap-2 font-mono text-sm font-bold tabular-nums">
-                  {ev.type === 'mcq' ? (
-                    ev.isCorrect ? (
-                      <span className="inline-flex items-center gap-1 text-emerald-700">
-                        <CheckCircle2 className="h-4 w-4" />
-                        Acertou (10,0)
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 text-red-700">
-                        <XCircle className="h-4 w-4" />
-                        Errou (0,0)
-                      </span>
-                    )
-                  ) : (
-                    <span className={isGood ? 'text-emerald-700' : 'text-red-700'}>
-                      Nota na régua: {ev.score.toFixed(1)} / 10
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <h3 className="mt-2 text-base font-bold text-slate-900">{ev.title}</h3>
-
-              {ev.type === 'mcq' ? (
-                <div className="mt-3 space-y-2 text-sm">
-                  <p className="text-slate-600">
-                    Sua resposta:{' '}
-                    <strong className="text-slate-900">{ev.selectedOptionId}</strong> · Resposta
-                    esperada: <strong className="text-sky-900">{ev.correctOptionId}</strong>
-                  </p>
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-slate-700">
-                    <p className="font-semibold text-slate-900">Resposta técnica esperada:</p>
-                    <p className="mt-1">{ev.expectedAnswer}</p>
-                    <p className="mt-2 text-xs text-slate-500">{ev.explanation}</p>
-                  </div>
-                </div>
-              ) : (
-                <div className="mt-3 space-y-3 text-sm">
-                  {ev.missingRubricItems && ev.missingRubricItems.length > 0 ? (
-                    <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-amber-900">
-                      <span className="font-semibold">O que faltou na régua:</span>{' '}
-                      {ev.missingRubricItems.join(', ')}.
-                    </div>
-                  ) : (
-                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-emerald-900">
-                      Todos os critérios objetivos da régua (nome, decisor, número, prazo e próximo
-                      passo datado) foram preenchidos.
-                    </div>
-                  )}
-
-                  {ev.rubricBreakdown && (
-                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                      {ev.rubricBreakdown.map((item) => (
-                        <div
-                          key={item.criterion}
-                          className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs"
-                        >
-                          <div className="flex items-center justify-between font-semibold">
-                            <span className="text-slate-800">{item.label}</span>
-                            <span className={item.met ? 'text-emerald-700' : 'text-red-700'}>
-                              {item.met ? 'Atendido' : 'Faltou'}
-                            </span>
-                          </div>
-                          <p className="mt-1 text-slate-500">{item.detail}</p>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </article>
-          );
-        })}
-      </div>
-
-      <div className="mt-8 flex justify-end">
-        <button
-          type="button"
-          onClick={() => {
-            setSubmissionResult(null);
-            setSelectedSellerId('');
-            setCustomName('');
-            setCustomRegion('');
-            setAnswers(buildInitialAnswers(questions));
-            setStep('intro');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-          }}
-          className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-        >
-          Nova Avaliação (Outro Vendedor)
-        </button>
+        <div className="mt-6 flex justify-end">
+          <button
+            type="button"
+            onClick={() => {
+              setReceipt(null);
+              setSelectedSellerId('');
+              setCustomName('');
+              setCustomRegion('');
+              setStartedAt('');
+              setElapsedSeconds(0);
+              setAnswers(buildInitialAnswers(questions));
+              setOptionOrders(createOptionOrders(questions));
+              setStep('intro');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Voltar ao Início
+          </button>
+        </div>
       </div>
     </section>
   );

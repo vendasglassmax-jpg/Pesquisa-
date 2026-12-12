@@ -96,8 +96,6 @@ export interface QuestionEvaluationResult {
 
 export interface SubmissionRecord {
   id: string;
-  ownerUid?: string;
-  ownerEmail?: string;
   sellerId: string;
   sellerName: string;
   region: string;
@@ -113,6 +111,21 @@ export interface SubmissionRecord {
   scoreGeral: number;
   managerNotes: string;
   status?: 'submitted' | 'calibrated';
+  isTestSimulation?: boolean;
+}
+
+export interface SubmissionReceipt {
+  id: string;
+  sellerName: string;
+  region: string;
+  submittedAt: string;
+  durationSeconds: number;
+}
+
+export interface RetakeAuthorization {
+  sellerKey: string;
+  sellerName: string;
+  authorizedAt: string;
 }
 
 export interface ActionPlanItem {

@@ -6,6 +6,8 @@ import {
   saveManagerPasswordHash,
 } from './db.ts';
 
+export const MIN_MANAGER_PASSWORD_LENGTH = 8;
+
 export function hashPasswordScrypt(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -38,7 +40,7 @@ export async function getManagerAuthStatus(): Promise<{
   usingEnvOverride: boolean;
 }> {
   const envPass = process.env.MANAGER_PASSWORD?.trim();
-  if (envPass && envPass.length > 0) {
+  if (envPass && envPass.length >= MIN_MANAGER_PASSWORD_LENGTH) {
     return { configured: true, usingEnvOverride: true };
   }
   const row = await getManagerAuthRow();
@@ -49,28 +51,16 @@ export async function getManagerAuthStatus(): Promise<{
 }
 
 export async function verifyManagerCredentials(password: string): Promise<boolean> {
+  if (typeof password !== 'string' || password.length < MIN_MANAGER_PASSWORD_LENGTH) {
+    return false;
+  }
   const envPass = process.env.MANAGER_PASSWORD?.trim();
-  if (envPass && envPass.length > 0) {
+  if (envPass && envPass.length >= MIN_MANAGER_PASSWORD_LENGTH) {
     return timingSafeEqualString(password, envPass);
   }
   const row = await getManagerAuthRow();
   if (!row || !row.password_hash) return false;
   return verifyPasswordScrypt(password, row.password_hash);
-}
-
-export async function claimInitialManagerPassword(
-  password: string
-): Promise<{ ok: boolean; error?: string }> {
-  const status = await getManagerAuthStatus();
-  if (status.usingEnvOverride || status.configured) {
-    return { ok: false, error: 'A senha do gestor já foi configurada anteriormente.' };
-  }
-  if (password.length < 4 || password.length > 128) {
-    return { ok: false, error: 'A senha deve ter entre 4 e 128 caracteres.' };
-  }
-  const hashed = hashPasswordScrypt(password);
-  await saveManagerPasswordHash(hashed);
-  return { ok: true };
 }
 
 export async function updateManagerPassword(
@@ -88,8 +78,11 @@ export async function updateManagerPassword(
   if (!(await verifyManagerCredentials(currentPassword))) {
     return { ok: false, error: 'Senha atual incorreta.' };
   }
-  if (newPassword.length < 4 || newPassword.length > 128) {
-    return { ok: false, error: 'A nova senha deve ter entre 4 e 128 caracteres.' };
+  if (newPassword.length < MIN_MANAGER_PASSWORD_LENGTH || newPassword.length > 128) {
+    return {
+      ok: false,
+      error: `A nova senha deve ter entre ${MIN_MANAGER_PASSWORD_LENGTH} e 128 caracteres.`,
+    };
   }
   await saveManagerPasswordHash(hashPasswordScrypt(newPassword));
   return { ok: true };

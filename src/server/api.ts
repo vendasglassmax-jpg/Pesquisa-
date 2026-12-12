@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response, Router } from 'express';
 import {
-  claimInitialManagerPassword,
+  MIN_MANAGER_PASSWORD_LENGTH,
   getManagerAuthStatus,
   issueManagerToken,
   requireManagerAuth,
@@ -9,20 +9,30 @@ import {
   verifyManagerCredentials,
 } from './auth.ts';
 import {
+  authorizeSellerRetake,
+  consumeSellerRetake,
   deleteActionPlan,
   deleteSubmissionById,
+  getLockedPresetSellerIds,
   getQuestionValidationOverrides,
   getSubmissionById,
   insertSubmission,
+  isSellerLocked,
   listActionPlans,
+  listRetakeAuthorizations,
   listSubmissions,
+  normalizeSellerKey,
   updateSubmissionCalibration,
   upsertActionPlan,
   upsertQuestionValidation,
 } from './db.ts';
 import { BLOCK_CONFIG, PRESET_SELLERS, QUESTIONS } from '../shared/questions.ts';
 import { evaluateSubmission, recalculateScores } from '../shared/scoring.ts';
-import type { QuestionAnswerPayload, SubmissionRecord } from '../shared/types.ts';
+import type {
+  QuestionAnswerPayload,
+  SubmissionReceipt,
+  SubmissionRecord,
+} from '../shared/types.ts';
 
 export function createApiRouter(): Router {
   const router = Router();
@@ -31,32 +41,57 @@ export function createApiRouter(): Router {
     res.json({ ok: true });
   });
 
-  // Public exam metadata (deliberately strips correctOptionId / expectedAnswer before submission)
-  router.get('/exam-meta', (_req, res) => {
-    const publicQuestions = QUESTIONS.map((q) => ({
-      id: q.id,
-      block: q.block,
-      order: q.order,
-      topicTag: q.topicTag,
-      title: q.title,
-      prompt: q.prompt,
-      type: q.type,
-      needsValidation: Boolean(q.needsValidation),
-      options: q.options,
-      rubricCriteria: q.rubricCriteria,
-      openPlaceholder: q.openPlaceholder,
-      structuredFields: q.structuredFields,
-      repeatGroup: q.repeatGroup,
-    }));
+  // Public exam metadata (strips correctOptionId, expectedAnswer, explanation, validationNote, needsValidation)
+  router.get('/exam-meta', async (_req, res, next) => {
+    try {
+      const publicQuestions = QUESTIONS.map((q) => ({
+        id: q.id,
+        block: q.block,
+        order: q.order,
+        topicTag: q.topicTag,
+        title: q.title,
+        prompt: q.prompt,
+        type: q.type,
+        options: q.options,
+        rubricCriteria: q.rubricCriteria,
+        openPlaceholder: q.openPlaceholder,
+        structuredFields: q.structuredFields,
+        repeatGroup: q.repeatGroup,
+      }));
 
-    res.json({
-      sellers: PRESET_SELLERS,
-      blocks: BLOCK_CONFIG,
-      questions: publicQuestions,
-    });
+      const lockedSellerIds = await getLockedPresetSellerIds();
+
+      res.json({
+        sellers: PRESET_SELLERS,
+        blocks: BLOCK_CONFIG,
+        questions: publicQuestions,
+        lockedSellerIds,
+        estimatedTimeLabel: '20 a 30 minutos',
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  // Submit completed assessment from a salesperson
+  // Check if a seller is locked due to prior submission (prevents duplicate entry before starting)
+  router.get('/seller-lock-status', async (req, res, next) => {
+    try {
+      const sellerId =
+        typeof req.query.sellerId === 'string' ? req.query.sellerId.trim().slice(0, 64) : '';
+      const sellerName =
+        typeof req.query.sellerName === 'string' ? req.query.sellerName.trim().slice(0, 100) : '';
+      if (!sellerId) {
+        res.status(400).json({ error: 'Vendedor não informado.' });
+        return;
+      }
+      const locked = await isSellerLocked(sellerId, sellerName);
+      res.json({ locked });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Submit completed assessment from a salesperson — returns ONLY receipt (never gabarito or scores)
   router.post('/submissions', async (req, res, next) => {
     try {
       const body = req.body as {
@@ -98,6 +133,16 @@ export function createApiRouter(): Router {
       }
       if (!region || region.length < 2) {
         res.status(400).json({ error: 'Informe a região de atuação.' });
+        return;
+      }
+
+      // Duplicate submission protection unless manager granted retake
+      const locked = await isSellerLocked(preset.id, sellerName);
+      if (locked) {
+        res.status(409).json({
+          error:
+            'Já existe uma avaliação registrada para este vendedor. Solicite a liberação de nova aplicação na Área do Gestor.',
+        });
         return;
       }
 
@@ -185,34 +230,30 @@ export function createApiRouter(): Router {
         scoreMercado: result.scoreMercado,
         scoreGeral: result.scoreGeral,
         managerNotes: '',
+        isTestSimulation: false,
       };
 
       await insertSubmission(record);
-      res.status(201).json({ submission: record });
+      await consumeSellerRetake(normalizeSellerKey(preset.id, sellerName));
+
+      const receipt: SubmissionReceipt = {
+        id: record.id,
+        sellerName: record.sellerName,
+        region: record.region,
+        submittedAt: record.submittedAt,
+        durationSeconds: record.durationSeconds,
+      };
+
+      res.status(201).json({ receipt });
     } catch (err) {
       next(err);
     }
   });
 
-  // Manager authentication routes
+  // Manager authentication routes (no public setup screen; password already configured on server)
   router.get('/manager/auth-status', async (_req, res, next) => {
     try {
       res.json(await getManagerAuthStatus());
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.post('/manager/setup', async (req, res, next) => {
-    try {
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
-      const claimed = await claimInitialManagerPassword(password);
-      if (!claimed.ok) {
-        res.status(409).json({ error: claimed.error });
-        return;
-      }
-      const token = await issueManagerToken();
-      res.status(201).json({ token, status: await getManagerAuthStatus() });
     } catch (err) {
       next(err);
     }
@@ -223,7 +264,16 @@ export function createApiRouter(): Router {
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
       const status = await getManagerAuthStatus();
       if (!status.configured) {
-        res.status(409).json({ error: 'Senha do gestor ainda não cadastrada.' });
+        res.status(503).json({
+          error:
+            'Senha do gestor não configurada no servidor. Defina a variável de ambiente MANAGER_PASSWORD com no mínimo 8 caracteres.',
+        });
+        return;
+      }
+      if (password.length < MIN_MANAGER_PASSWORD_LENGTH) {
+        res.status(401).json({
+          error: `A senha do gestor deve conter no mínimo ${MIN_MANAGER_PASSWORD_LENGTH} caracteres.`,
+        });
         return;
       }
       if (!(await verifyManagerCredentials(password))) {
@@ -256,9 +306,13 @@ export function createApiRouter(): Router {
   // Protected Manager Endpoints
   router.get('/manager/submissions', requireManagerAuth, async (_req, res, next) => {
     try {
-      const submissions = await listSubmissions();
+      const [submissions, retakeAuthorizations] = await Promise.all([
+        listSubmissions(),
+        listRetakeAuthorizations(),
+      ]);
       res.json({
         submissions,
+        retakeAuthorizations,
         sellers: PRESET_SELLERS,
         blocks: BLOCK_CONFIG,
         questions: QUESTIONS,
@@ -288,6 +342,10 @@ export function createApiRouter(): Router {
         typeof req.body?.managerNotes === 'string'
           ? req.body.managerNotes.trim().slice(0, 3000)
           : existing.managerNotes;
+      const isTestSimulation =
+        typeof req.body?.isTestSimulation === 'boolean'
+          ? req.body.isTestSimulation
+          : existing.isTestSimulation;
 
       const updatedEvals = existing.evaluations.map((ev) => {
         const patch = overrides[ev.questionId];
@@ -309,7 +367,13 @@ export function createApiRouter(): Router {
       });
 
       const newScores = recalculateScores(updatedEvals);
-      const updated = await updateSubmissionCalibration(id, updatedEvals, newScores, managerNotes);
+      const updated = await updateSubmissionCalibration(
+        id,
+        updatedEvals,
+        newScores,
+        managerNotes,
+        isTestSimulation
+      );
       res.json({ submission: updated });
     } catch (err) {
       next(err);
@@ -328,6 +392,37 @@ export function createApiRouter(): Router {
       next(err);
     }
   });
+
+  router.post('/manager/retake-authorizations', requireManagerAuth, async (req, res, next) => {
+    try {
+      const sellerId = typeof req.body?.sellerId === 'string' ? req.body.sellerId.trim() : '';
+      const sellerName =
+        typeof req.body?.sellerName === 'string' ? req.body.sellerName.trim().slice(0, 100) : '';
+      if (!sellerId && !sellerName) {
+        res.status(400).json({ error: 'Informe o vendedor para liberar reaplicação.' });
+        return;
+      }
+      const key = normalizeSellerKey(sellerId || 'outro', sellerName);
+      const item = await authorizeSellerRetake(key, sellerName || sellerId);
+      res.status(201).json({ item });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete(
+    '/manager/retake-authorizations/:sellerKey',
+    requireManagerAuth,
+    async (req, res, next) => {
+      try {
+        const key = decodeURIComponent(String(req.params.sellerKey || ''));
+        await consumeSellerRetake(key);
+        res.json({ ok: true });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
 
   router.get('/manager/action-plans', requireManagerAuth, async (_req, res, next) => {
     try {
