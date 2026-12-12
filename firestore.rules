@@ -1,0 +1,211 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'vendas.glassmax@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidSubmission(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'ownerEmail', 'sellerId', 'sellerName', 'region',
+        'isCustomSeller', 'startedAt', 'submittedAt', 'durationSeconds',
+        'answers', 'evaluations', 'scoreConstrutivos', 'scoreRecortados',
+        'scoreMercado', 'scoreGeral', 'managerNotes', 'status',
+        'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerUid', 'ownerEmail', 'sellerId', 'sellerName', 'region',
+        'isCustomSeller', 'startedAt', 'submittedAt', 'durationSeconds',
+        'answers', 'evaluations', 'scoreConstrutivos', 'scoreRecortados',
+        'scoreMercado', 'scoreGeral', 'managerNotes', 'status',
+        'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.ownerUid) &&
+      data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200 &&
+      isValidId(data.sellerId) && data.sellerId.size() <= 64 &&
+      data.sellerName is string && data.sellerName.size() >= 2 && data.sellerName.size() <= 100 &&
+      data.region is string && data.region.size() >= 2 && data.region.size() <= 100 &&
+      data.isCustomSeller is bool &&
+      data.startedAt is string && data.startedAt.size() >= 10 && data.startedAt.size() <= 50 &&
+      data.submittedAt is string && data.submittedAt.size() >= 10 && data.submittedAt.size() <= 50 &&
+      data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400 &&
+      data.answers is map && data.answers.size() <= 40 &&
+      data.evaluations is list && data.evaluations.size() > 0 && data.evaluations.size() <= 30 &&
+      data.evaluations[0] is map &&
+      data.scoreConstrutivos is number && data.scoreConstrutivos >= 0 && data.scoreConstrutivos <= 10 &&
+      data.scoreRecortados is number && data.scoreRecortados >= 0 && data.scoreRecortados <= 10 &&
+      data.scoreMercado is number && data.scoreMercado >= 0 && data.scoreMercado <= 10 &&
+      data.scoreGeral is number && data.scoreGeral >= 0 && data.scoreGeral <= 10 &&
+      data.managerNotes is string && data.managerNotes.size() <= 3000 &&
+      data.status in ['submitted', 'calibrated'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidActionPlan(data) {
+      return data.keys().hasAll([
+        'scope', 'sellerName', 'gapTopic', 'actionDescription',
+        'responsible', 'deadline', 'currentStage', 'status',
+        'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'scope', 'sellerName', 'gapTopic', 'actionDescription',
+        'responsible', 'deadline', 'currentStage', 'status',
+        'createdAt', 'updatedAt'
+      ]) &&
+      data.scope is string && data.scope.size() >= 1 && data.scope.size() <= 64 &&
+      data.sellerName is string && data.sellerName.size() >= 1 && data.sellerName.size() <= 120 &&
+      data.gapTopic is string && data.gapTopic.size() >= 1 && data.gapTopic.size() <= 300 &&
+      data.actionDescription is string && data.actionDescription.size() >= 1 && data.actionDescription.size() <= 1500 &&
+      data.responsible is string && data.responsible.size() >= 1 && data.responsible.size() <= 150 &&
+      data.deadline is string && data.deadline.size() >= 1 && data.deadline.size() <= 120 &&
+      data.currentStage in ['nota_3', 'meta_6', 'meta_7_8'] &&
+      data.status in ['pendente', 'em_andamento', 'concluido'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidQuestionValidation(data, qId) {
+      return data.keys().hasAll([
+        'questionId', 'validatedExpectedAnswer', 'validatedByManager',
+        'managerNote', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'questionId', 'validatedExpectedAnswer', 'validatedByManager',
+        'managerNote', 'updatedAt'
+      ]) &&
+      data.questionId == qId &&
+      isValidId(data.questionId) && data.questionId.size() <= 80 &&
+      data.validatedExpectedAnswer is string && data.validatedExpectedAnswer.size() >= 1 && data.validatedExpectedAnswer.size() <= 2500 &&
+      data.validatedByManager is bool &&
+      data.managerNote is string && data.managerNote.size() <= 1000 &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'createdAt']) &&
+      data.keys().hasOnly(['email', 'createdAt']) &&
+      data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+      data.createdAt is timestamp;
+    }
+
+    // Collection: submissions
+    match /submissions/{submissionId} {
+      allow get: if isValidId(submissionId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().ownerUid == request.auth.uid)
+      );
+
+      allow list: if isAdmin() || (
+        isSignedIn() && resource.data.ownerUid == request.auth.uid
+      );
+
+      allow create: if isSignedIn() &&
+        isValidId(submissionId) &&
+        isValidSubmission(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().ownerEmail == request.auth.token.email &&
+        incoming().status == 'submitted' &&
+        incoming().managerNotes == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(submissionId) &&
+        isValidSubmission(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().ownerEmail == existing().ownerEmail &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'evaluations', 'scoreConstrutivos', 'scoreRecortados',
+          'scoreMercado', 'scoreGeral', 'managerNotes', 'status', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(submissionId);
+    }
+
+    // Collection: actionPlans (manager-only)
+    match /actionPlans/{planId} {
+      allow get: if isAdmin() && isValidId(planId);
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+        isValidId(planId) &&
+        isValidActionPlan(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(planId) &&
+        isValidActionPlan(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'scope', 'sellerName', 'gapTopic', 'actionDescription',
+          'responsible', 'deadline', 'currentStage', 'status', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(planId);
+    }
+
+    // Collection: questionValidations (manager-only)
+    match /questionValidations/{questionId} {
+      allow get: if isAdmin() && isValidId(questionId);
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+        isValidId(questionId) &&
+        isValidQuestionValidation(incoming(), questionId) &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(questionId) &&
+        isValidQuestionValidation(incoming(), questionId) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'validatedExpectedAnswer', 'validatedByManager', 'managerNote', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(questionId);
+    }
+
+    // Collection: admins (manager-only)
+    match /admins/{adminUid} {
+      allow get: if isAdmin() && isValidId(adminUid);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminUser(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(adminUid);
+    }
+  }
+}

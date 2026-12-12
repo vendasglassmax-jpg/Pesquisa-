@@ -1,0 +1,6 @@
+{
+  "name": "Avaliação dos Vendedores — Thermo-Iso",
+  "description": "Plataforma de avaliação técnica e comercial de vendedores Thermo-Iso, com apuração por blocos, régua de mensurabilidade, painel da diretoria, plano de ação e exportação PDF/Excel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

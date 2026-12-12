@@ -1,0 +1,245 @@
+{
+  "entities": {
+    "Submission": {
+      "title": "Submission",
+      "description": "Avaliação técnica e comercial enviada por um vendedor Isorecort / Thermo-Iso.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "sellerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sellerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "region": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "isCustomSeller": {
+          "type": "boolean"
+        },
+        "startedAt": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 50
+        },
+        "submittedAt": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 50
+        },
+        "durationSeconds": {
+          "type": "number"
+        },
+        "answers": {
+          "type": "object"
+        },
+        "evaluations": {
+          "type": "array"
+        },
+        "scoreConstrutivos": {
+          "type": "number"
+        },
+        "scoreRecortados": {
+          "type": "number"
+        },
+        "scoreMercado": {
+          "type": "number"
+        },
+        "scoreGeral": {
+          "type": "number"
+        },
+        "managerNotes": {
+          "type": "string",
+          "maxLength": 3000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["submitted", "calibrated"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "ownerEmail",
+        "sellerId",
+        "sellerName",
+        "region",
+        "isCustomSeller",
+        "startedAt",
+        "submittedAt",
+        "durationSeconds",
+        "answers",
+        "evaluations",
+        "scoreConstrutivos",
+        "scoreRecortados",
+        "scoreMercado",
+        "scoreGeral",
+        "managerNotes",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActionPlan": {
+      "title": "ActionPlan",
+      "description": "Item do plano de ação e treinamento gerencial (Nota 3 -> 6 -> 7-8).",
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "sellerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "gapTopic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "actionDescription": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1500
+        },
+        "responsible": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "deadline": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "currentStage": {
+          "type": "string",
+          "enum": ["nota_3", "meta_6", "meta_7_8"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pendente", "em_andamento", "concluido"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "scope",
+        "sellerName",
+        "gapTopic",
+        "actionDescription",
+        "responsible",
+        "deadline",
+        "currentStage",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "QuestionValidation": {
+      "title": "QuestionValidation",
+      "description": "Validação de densidade e especificação técnica pelo gestor antes da aplicação.",
+      "type": "object",
+      "properties": {
+        "questionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "validatedExpectedAnswer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2500
+        },
+        "validatedByManager": {
+          "type": "boolean"
+        },
+        "managerNote": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "questionId",
+        "validatedExpectedAnswer",
+        "validatedByManager",
+        "managerNote",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Registro de administrador autorizado a ler e gerenciar avaliações.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/Submission" },
+      "description": "Avaliações enviadas pelos vendedores, vinculadas ao ownerUid autenticado e visíveis ao gestor."
+    },
+    "/actionPlans/{planId}": {
+      "schema": { "$ref": "#/entities/ActionPlan" },
+      "description": "Planos de ação coletivos e individuais gerenciados exclusivamente pelo gestor."
+    },
+    "/questionValidations/{questionId}": {
+      "schema": { "$ref": "#/entities/QuestionValidation" },
+      "description": "Validações internas de fichas técnicas e densidades gerenciadas pelo gestor."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Lista de administradores autorizados além do e-mail principal inicializado."
+    }
+  }
+}

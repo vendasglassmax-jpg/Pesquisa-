@@ -1,0 +1,438 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { QUESTIONS } from '../shared/questions.ts';
+import type {
+  ActionPlanItem,
+  QuestionAnswerPayload,
+  QuestionEvaluationResult,
+  QuestionValidationOverride,
+  SubmissionRecord,
+} from '../shared/types.ts';
+
+function resolveDatabaseFilePath(): string {
+  const baseDataDir = path.resolve(process.cwd(), 'data');
+  const configured = process.env.DATABASE_PATH?.trim();
+  if (!configured) {
+    fs.mkdirSync(baseDataDir, { recursive: true });
+    return path.join(baseDataDir, 'avaliacoes.db');
+  }
+  const resolved = path.resolve(process.cwd(), configured);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  return resolved;
+}
+
+const dbPath = resolveDatabaseFilePath();
+const db = new Database(dbPath);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS submissions (
+    id TEXT PRIMARY KEY,
+    seller_id TEXT NOT NULL,
+    seller_name TEXT NOT NULL,
+    region TEXT NOT NULL,
+    is_custom_seller INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    submitted_at TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL DEFAULT 0,
+    answers_json TEXT NOT NULL,
+    evaluation_json TEXT NOT NULL,
+    score_construtivos REAL NOT NULL,
+    score_recortados REAL NOT NULL,
+    score_mercado REAL NOT NULL,
+    score_geral REAL NOT NULL,
+    manager_notes TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS action_plans (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    seller_name TEXT NOT NULL DEFAULT '',
+    gap_topic TEXT NOT NULL,
+    action_description TEXT NOT NULL,
+    responsible TEXT NOT NULL,
+    deadline TEXT NOT NULL,
+    current_stage TEXT NOT NULL DEFAULT 'nota_3',
+    status TEXT NOT NULL DEFAULT 'pendente',
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS question_validations (
+    question_id TEXT PRIMARY KEY,
+    validated_expected_answer TEXT NOT NULL,
+    validated_by_manager INTEGER NOT NULL DEFAULT 0,
+    manager_note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS manager_auth (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    password_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+`);
+
+// Seed initial team training roadmap once if empty (Nota ~3 -> Meta 6 -> Meta 7-8)
+const existingPlansCount = db.prepare('SELECT COUNT(*) as total FROM action_plans').get() as {
+  total: number;
+};
+
+if (existingPlansCount.total === 0) {
+  const now = new Date().toISOString();
+  const initialPlans: ActionPlanItem[] = [
+    {
+      id: 'plan-team-1',
+      scope: 'team',
+      sellerName: 'Todo o time (8 vendedores)',
+      gapTopic: 'Construtivos: Moldura (resina elastomérica vs 1F), Shaft (vs drywall) e Monopainel',
+      actionDescription:
+        'Workshop técnico prático com amostras físicas de Moldura, Shaft e Monopainel + simulação de quebra de objeção ("EPS é isopor e pega fogo" — NBR 11752 Classe F) para elevar base técnica de 3 para 6.',
+      responsible: 'Gestor Comercial + Engenharia Thermo-Iso',
+      deadline: '15 dias após fechamento da rodada',
+      currentStage: 'nota_3',
+      status: 'pendente',
+      updatedAt: now,
+    },
+    {
+      id: 'plan-team-2',
+      scope: 'team',
+      sellerName: 'Todo o time (8 vendedores)',
+      gapTopic: 'Recortados de Bataguaçu: 7 linhas (Lajota, Placas, Colchão, Telha, IsoBaldrame, GeoSolution)',
+      actionDescription:
+        'Treinamento focado por vertical (Lajeiros, Perfiladoras de Telha e Colchoeiros) com matriz de aplicação, densidade e argumento de custo total vs substituto.',
+      responsible: 'Gestor Comercial + Unidade Bataguaçu',
+      deadline: '25 dias após fechamento da rodada',
+      currentStage: 'meta_6',
+      status: 'pendente',
+      updatedAt: now,
+    },
+    {
+      id: 'plan-team-3',
+      scope: 'team',
+      sellerName: 'Todo o time (8 vendedores)',
+      gapTopic: 'Mercado e carteira: régua de 5 pontos (nome, decisor, número, prazo, próximo passo)',
+      actionDescription:
+        'Revisão semanal 1:1 de funil exigindo 100% dos lajeiros, telheiros e colchoeiros visitados, 3 maiores contas mapeadas com decisor e agenda qualificada para visita da diretoria (meta nota 7–8).',
+      responsible: 'Gestor Comercial + Vendedores Regionais',
+      deadline: 'Reavaliação oficial em 45 dias',
+      currentStage: 'meta_7_8',
+      status: 'pendente',
+      updatedAt: now,
+    },
+  ];
+
+  const insertPlan = db.prepare(`
+    INSERT INTO action_plans (id, scope, seller_name, gap_topic, action_description, responsible, deadline, current_stage, status, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const seedTx = db.transaction((items: ActionPlanItem[]) => {
+    for (const item of items) {
+      insertPlan.run(
+        item.id,
+        item.scope,
+        item.sellerName,
+        item.gapTopic,
+        item.actionDescription,
+        item.responsible,
+        item.deadline,
+        item.currentStage,
+        item.status,
+        item.updatedAt
+      );
+    }
+  });
+  seedTx(initialPlans);
+}
+
+// Seed validation override entries for questions flagged with needsValidation if missing
+const insertValidation = db.prepare(`
+  INSERT OR IGNORE INTO question_validations (question_id, validated_expected_answer, validated_by_manager, manager_note, updated_at)
+  VALUES (?, ?, 0, ?, ?)
+`);
+const nowIso = new Date().toISOString();
+for (const q of QUESTIONS) {
+  if (q.needsValidation) {
+    insertValidation.run(q.id, q.expectedAnswer, q.validationNote || '', nowIso);
+  }
+}
+
+export function getManagerAuthRow(): { password_hash: string; updated_at: string } | undefined {
+  return db
+    .prepare('SELECT password_hash, updated_at FROM manager_auth WHERE id = 1')
+    .get() as { password_hash: string; updated_at: string } | undefined;
+}
+
+export function saveManagerPasswordHash(passwordHash: string): void {
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO manager_auth (id, password_hash, updated_at)
+    VALUES (1, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash, updated_at = excluded.updated_at
+  `).run(passwordHash, now);
+}
+
+export function getQuestionValidationOverrides(): Record<string, QuestionValidationOverride> {
+  const rows = db
+    .prepare(
+      'SELECT question_id, validated_expected_answer, validated_by_manager, manager_note, updated_at FROM question_validations'
+    )
+    .all() as Array<{
+    question_id: string;
+    validated_expected_answer: string;
+    validated_by_manager: number;
+    manager_note: string;
+    updated_at: string;
+  }>;
+
+  const map: Record<string, QuestionValidationOverride> = {};
+  for (const r of rows) {
+    map[r.question_id] = {
+      questionId: r.question_id,
+      validatedExpectedAnswer: r.validated_expected_answer,
+      validatedByManager: Boolean(r.validated_by_manager),
+      managerNote: r.manager_note,
+      updatedAt: r.updated_at,
+    };
+  }
+  return map;
+}
+
+export function upsertQuestionValidation(override: {
+  questionId: string;
+  validatedExpectedAnswer: string;
+  validatedByManager: boolean;
+  managerNote: string;
+}): QuestionValidationOverride {
+  const updatedAt = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO question_validations (question_id, validated_expected_answer, validated_by_manager, manager_note, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(question_id) DO UPDATE SET
+      validated_expected_answer = excluded.validated_expected_answer,
+      validated_by_manager = excluded.validated_by_manager,
+      manager_note = excluded.manager_note,
+      updated_at = excluded.updated_at
+  `).run(
+    override.questionId,
+    override.validatedExpectedAnswer,
+    override.validatedByManager ? 1 : 0,
+    override.managerNote,
+    updatedAt
+  );
+
+  return {
+    questionId: override.questionId,
+    validatedExpectedAnswer: override.validatedExpectedAnswer,
+    validatedByManager: override.validatedByManager,
+    managerNote: override.managerNote,
+    updatedAt,
+  };
+}
+
+function mapSubmissionRow(row: {
+  id: string;
+  seller_id: string;
+  seller_name: string;
+  region: string;
+  is_custom_seller: number;
+  started_at: string;
+  submitted_at: string;
+  duration_seconds: number;
+  answers_json: string;
+  evaluation_json: string;
+  score_construtivos: number;
+  score_recortados: number;
+  score_mercado: number;
+  score_geral: number;
+  manager_notes: string;
+}): SubmissionRecord {
+  return {
+    id: row.id,
+    sellerId: row.seller_id,
+    sellerName: row.seller_name,
+    region: row.region,
+    isCustomSeller: Boolean(row.is_custom_seller),
+    startedAt: row.started_at,
+    submittedAt: row.submitted_at,
+    durationSeconds: row.duration_seconds,
+    answers: JSON.parse(row.answers_json) as Record<string, QuestionAnswerPayload>,
+    evaluations: JSON.parse(row.evaluation_json) as QuestionEvaluationResult[],
+    scoreConstrutivos: row.score_construtivos,
+    scoreRecortados: row.score_recortados,
+    scoreMercado: row.score_mercado,
+    scoreGeral: row.score_geral,
+    managerNotes: row.manager_notes || '',
+  };
+}
+
+export function insertSubmission(record: SubmissionRecord): void {
+  db.prepare(`
+    INSERT INTO submissions (
+      id, seller_id, seller_name, region, is_custom_seller,
+      started_at, submitted_at, duration_seconds,
+      answers_json, evaluation_json,
+      score_construtivos, score_recortados, score_mercado, score_geral,
+      manager_notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    record.id,
+    record.sellerId,
+    record.sellerName,
+    record.region,
+    record.isCustomSeller ? 1 : 0,
+    record.startedAt,
+    record.submittedAt,
+    record.durationSeconds,
+    JSON.stringify(record.answers),
+    JSON.stringify(record.evaluations),
+    record.scoreConstrutivos,
+    record.scoreRecortados,
+    record.scoreMercado,
+    record.scoreGeral,
+    record.managerNotes
+  );
+}
+
+export function listSubmissions(): SubmissionRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM submissions ORDER BY submitted_at DESC')
+    .all() as Parameters<typeof mapSubmissionRow>[0][];
+  return rows.map(mapSubmissionRow);
+}
+
+export function getSubmissionById(id: string): SubmissionRecord | null {
+  const row = db
+    .prepare('SELECT * FROM submissions WHERE id = ?')
+    .get(id) as Parameters<typeof mapSubmissionRow>[0] | undefined;
+  return row ? mapSubmissionRow(row) : null;
+}
+
+export function updateSubmissionCalibration(
+  id: string,
+  evaluations: QuestionEvaluationResult[],
+  scores: {
+    scoreConstrutivos: number;
+    scoreRecortados: number;
+    scoreMercado: number;
+    scoreGeral: number;
+  },
+  managerNotes: string
+): SubmissionRecord | null {
+  const info = db
+    .prepare(`
+      UPDATE submissions
+      SET evaluation_json = ?,
+          score_construtivos = ?,
+          score_recortados = ?,
+          score_mercado = ?,
+          score_geral = ?,
+          manager_notes = ?
+      WHERE id = ?
+    `)
+    .run(
+      JSON.stringify(evaluations),
+      scores.scoreConstrutivos,
+      scores.scoreRecortados,
+      scores.scoreMercado,
+      scores.scoreGeral,
+      managerNotes,
+      id
+    );
+  if (info.changes === 0) return null;
+  return getSubmissionById(id);
+}
+
+export function deleteSubmissionById(id: string): boolean {
+  const info = db.prepare('DELETE FROM submissions WHERE id = ?').run(id);
+  return info.changes > 0;
+}
+
+export function listActionPlans(): ActionPlanItem[] {
+  const rows = db
+    .prepare('SELECT * FROM action_plans ORDER BY updated_at DESC')
+    .all() as Array<{
+    id: string;
+    scope: string;
+    seller_name: string;
+    gap_topic: string;
+    action_description: string;
+    responsible: string;
+    deadline: string;
+    current_stage: 'nota_3' | 'meta_6' | 'meta_7_8';
+    status: 'pendente' | 'em_andamento' | 'concluido';
+    updated_at: string;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    scope: r.scope,
+    sellerName: r.seller_name,
+    gapTopic: r.gap_topic,
+    actionDescription: r.action_description,
+    responsible: r.responsible,
+    deadline: r.deadline,
+    currentStage: r.current_stage,
+    status: r.status,
+    updatedAt: r.updated_at,
+  }));
+}
+
+export function upsertActionPlan(input: {
+  id?: string;
+  scope: string;
+  sellerName: string;
+  gapTopic: string;
+  actionDescription: string;
+  responsible: string;
+  deadline: string;
+  currentStage: 'nota_3' | 'meta_6' | 'meta_7_8';
+  status: 'pendente' | 'em_andamento' | 'concluido';
+}): ActionPlanItem {
+  const id = input.id && input.id.trim() ? input.id.trim() : `plan-${crypto.randomUUID()}`;
+  const updatedAt = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO action_plans (id, scope, seller_name, gap_topic, action_description, responsible, deadline, current_stage, status, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      scope = excluded.scope,
+      seller_name = excluded.seller_name,
+      gap_topic = excluded.gap_topic,
+      action_description = excluded.action_description,
+      responsible = excluded.responsible,
+      deadline = excluded.deadline,
+      current_stage = excluded.current_stage,
+      status = excluded.status,
+      updated_at = excluded.updated_at
+  `).run(
+    id,
+    input.scope,
+    input.sellerName,
+    input.gapTopic,
+    input.actionDescription,
+    input.responsible,
+    input.deadline,
+    input.currentStage,
+    input.status,
+    updatedAt
+  );
+  return {
+    id,
+    scope: input.scope,
+    sellerName: input.sellerName,
+    gapTopic: input.gapTopic,
+    actionDescription: input.actionDescription,
+    responsible: input.responsible,
+    deadline: input.deadline,
+    currentStage: input.currentStage,
+    status: input.status,
+    updatedAt,
+  };
+}
+
+export function deleteActionPlan(id: string): boolean {
+  const info = db.prepare('DELETE FROM action_plans WHERE id = ?').run(id);
+  return info.changes > 0;
+}
